@@ -11,12 +11,42 @@ import scenario from '../../packages/domain/test/fixtures/local-evm-scenario/sce
 import registryJSON from '../../packages/domain/test/fixtures/local-evm-scenario/registry.json' with { type: 'json' };
 import vectors from '../../packages/wallet/test/fixtures/peer-acceptance-v1.json' with { type: 'json' };
 
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer').get;
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength').get;
+const typedArrayByteOffset = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset').get;
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+const arrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
+const uint8Fill = Uint8Array.prototype.fill;
+
 const PASS = 'synthetic peer replay browser passphrase';
 const MAX_BACKUP_BYTES = 1024 * 1024;
+const MAX_HEX_BYTES = 1024;
+const MAX_U64 = (1n << 64n) - 1n;
 const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 
-export function parseHex0xBytes(value) {
-  if (typeof value !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(value)) {
+function wipeBytes(bytes) {
+  try {
+    if (bytes === null || typeof bytes !== 'object') return;
+    if (typedArrayTag.call(bytes) !== 'Uint8Array') return;
+    uint8Fill.call(bytes, 0);
+  } catch { /* ignore */ }
+}
+
+function isPlainObject(value) {
+  try {
+    if (value === null || typeof value !== 'object') return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+export function parseHex0xBytes(value, maxBytes = MAX_HEX_BYTES) {
+  if (typeof value !== 'string' || !Number.isInteger(maxBytes) || maxBytes < 1
+    || value.length > 2 + maxBytes * 2 || !/^0x(?:[0-9a-fA-F]{2})+$/.test(value)) {
     throw new Error('PEER_FIXTURE_INVALID_HEX');
   }
   const body = value.slice(2);
@@ -26,31 +56,118 @@ export function parseHex0xBytes(value) {
 }
 
 function validateSecondsString(value) {
-  if (typeof value !== 'string' || !/^\d{1,20}$/.test(value)) {
+  if (typeof value !== 'string' || !/^(?:0|[1-9][0-9]{0,19})$/.test(value)) {
+    throw new Error('PEER_FIXTURE_INVALID_INPUT');
+  }
+  if (BigInt(value) > MAX_U64) {
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
   return value;
 }
 
 function copyBackupBytes(value) {
-  if (!(Array.isArray(value) || value instanceof Uint8Array) || value.length === 0 || value.length > MAX_BACKUP_BYTES) {
+  let out;
+  try {
+    if (value === null || typeof value !== 'object') throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    let tag;
+    try { tag = typedArrayTag.call(value); } catch { tag = undefined; }
+    if (tag === 'Uint8Array') {
+      const buf = typedArrayBuffer.call(value);
+      const bufLen = arrayBufferByteLength.call(buf);
+      if (arrayBufferDetached?.call(buf) === true) throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      const len = typedArrayByteLength.call(value);
+      const off = typedArrayByteOffset.call(value);
+      if (len === 0 || len > MAX_BACKUP_BYTES || off + len > bufLen) {
+        throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      }
+      out = new Uint8Array(len);
+      out.set(new Uint8Array(buf, off, len));
+      return out;
+    }
+    if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
+      || Object.getOwnPropertySymbols(value).length !== 0) {
+      throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    }
+    const lenDesc = Object.getOwnPropertyDescriptor(value, 'length');
+    if (!lenDesc || !('value' in lenDesc) || !Number.isInteger(lenDesc.value)
+      || lenDesc.value === 0 || lenDesc.value > MAX_BACKUP_BYTES) {
+      throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    }
+    const len = lenDesc.value;
+    if (Object.getOwnPropertyNames(value).length !== len + 1) throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      const desc = Object.getOwnPropertyDescriptor(value, String(i));
+      if (!desc || !('value' in desc) || !desc.enumerable) throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      const byte = desc.value;
+      if (typeof byte !== 'number' || !Number.isInteger(byte) || Object.is(byte, -0) || byte < 0 || byte > 255) {
+        throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      }
+      out[i] = byte;
+    }
+    try { structuredClone(value); } catch { throw new Error('PEER_FIXTURE_INVALID_INPUT'); }
+    return out;
+  } catch (error) {
+    wipeBytes(out);
+    if (error instanceof Error && error.message === 'PEER_FIXTURE_INVALID_INPUT') throw error;
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
-  const out = new Uint8Array(value.length);
-  for (let i = 0; i < value.length; i++) {
-    const byte = value[i];
-    if (!Number.isInteger(byte) || byte < 0 || byte > 255) throw new Error('PEER_FIXTURE_INVALID_INPUT');
-    out[i] = byte;
-  }
-  return out;
 }
 
-export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(), cryptoProvider = globalThis.crypto } = {}) {
-  if (!store || typeof store !== 'object' || typeof cryptoProvider?.subtle?.digest !== 'function') {
+function validateStore(store) {
+  if (!store || typeof store !== 'object'
+    || typeof store.get !== 'function'
+    || typeof store.add !== 'function'
+    || typeof store.compareAndSwap !== 'function'
+    || typeof store.subscribeInvalidation !== 'function') {
     throw new Error('PEER_FIXTURE_INVALID_INPUT');
   }
+}
+
+function validateCryptoProvider(cryptoProvider) {
+  const subtle = cryptoProvider?.subtle;
+  if (!cryptoProvider || typeof cryptoProvider !== 'object'
+    || typeof cryptoProvider.getRandomValues !== 'function'
+    || !subtle || typeof subtle !== 'object'
+    || typeof subtle.digest !== 'function'
+    || typeof subtle.importKey !== 'function'
+    || typeof subtle.deriveBits !== 'function'
+    || typeof subtle.deriveKey !== 'function'
+    || typeof subtle.encrypt !== 'function'
+    || typeof subtle.decrypt !== 'function') {
+    throw new Error('PEER_FIXTURE_INVALID_INPUT');
+  }
+}
+
+export async function createPeerReplayFixture(options) {
+  let store, cryptoProvider;
+  if (options === undefined) {
+    store = new IndexedDbVaultStore();
+    cryptoProvider = globalThis.crypto;
+  } else {
+    try {
+      if (!isPlainObject(options) || Object.getOwnPropertySymbols(options).length !== 0) {
+        throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      }
+      const keys = Object.getOwnPropertyNames(options);
+      for (const key of keys) {
+        if (key !== 'store' && key !== 'cryptoProvider') throw new Error('PEER_FIXTURE_INVALID_INPUT');
+        const desc = Object.getOwnPropertyDescriptor(options, key);
+        if (!desc || !('value' in desc) || !desc.enumerable) throw new Error('PEER_FIXTURE_INVALID_INPUT');
+      }
+      const storeDesc = Object.getOwnPropertyDescriptor(options, 'store');
+      const cryptoDesc = Object.getOwnPropertyDescriptor(options, 'cryptoProvider');
+      store = storeDesc && storeDesc.value !== undefined ? storeDesc.value : new IndexedDbVaultStore();
+      cryptoProvider = cryptoDesc && cryptoDesc.value !== undefined ? cryptoDesc.value : globalThis.crypto;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'PEER_FIXTURE_INVALID_INPUT') throw error;
+      throw new Error('PEER_FIXTURE_INVALID_INPUT');
+    }
+  }
+  validateStore(store);
+  validateCryptoProvider(cryptoProvider);
   const vault = new EncryptedVaultService(store, cryptoProvider, { lifecycle: false });
-  const backup = new EncryptedBackupService(store);
+  const backup = new EncryptedBackupService(store, cryptoProvider);
   const vector = vectors.vectors.find(row => row.role === 'seller' && row.assetKind === 'native');
   if (!vector) throw new Error('PEER_FIXTURE_MISSING_VECTOR');
   const sha256 = async bytes => hex(new Uint8Array(await cryptoProvider.subtle.digest('SHA-256', bytes)));
@@ -102,8 +219,25 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
     if (!session || !ledger) throw new Error('PEER_FIXTURE_NOT_OPENED');
   }
   function attach(opened) {
-    session = value(opened);
-    ledger = new CandidatePeerReplayLedger(vault, session);
+    const nextSession = value(opened);
+    let nextLedger;
+    try {
+      nextLedger = new CandidatePeerReplayLedger(vault, nextSession);
+    } catch (error) {
+      vault.lock(nextSession.sessionId);
+      throw error;
+    }
+    const prevLedger = ledger;
+    const prevSession = session;
+    session = nextSession;
+    ledger = nextLedger;
+    try {
+      prevLedger?.dispose();
+    } finally {
+      if (prevSession && prevSession.sessionId !== nextSession.sessionId) {
+        vault.lock(prevSession.sessionId);
+      }
+    }
     return session.profileId;
   }
   async function mint() {
@@ -127,8 +261,8 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
       evidence = result.value;
       return evidence;
     } finally {
-      termsSignature.fill(0);
-      bindingSignature.fill(0);
+      wipeBytes(termsSignature);
+      wipeBytes(bindingSignature);
     }
   }
   const open = async profileId => {
@@ -140,9 +274,10 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
     open,
     admit: async () => {
       requireOpen();
-      const termsSignature = parseHex0xBytes(vector.termsSignature);
-      const bindingSignature = parseHex0xBytes(vector.bindingSignature);
+      let termsSignature, bindingSignature;
       try {
+        termsSignature = parseHex0xBytes(vector.termsSignature);
+        bindingSignature = parseHex0xBytes(vector.bindingSignature);
         return await ledger.admitEoa(scenarioRegistry, scenario.domain, scenario.sets.native.terms, {
           role: 'seller',
           ownMessagingKey: vector.binding.ownMessagingKey,
@@ -151,8 +286,8 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
           envelopeExpiresAtSeconds: '1699993600',
         }, { binding: vector.binding, termsSignature, bindingSignature });
       } finally {
-        termsSignature.fill(0);
-        bindingSignature.fill(0);
+        wipeBytes(termsSignature);
+        wipeBytes(bindingSignature);
       }
     },
     tombstone: () => {
@@ -176,13 +311,18 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
       requireOpen();
       const record = value(await vault.read(session.sessionId, PEER_REPLAY_RECORD_ID));
       if (record === null) return null;
-      const json = JSON.parse(new TextDecoder().decode(decodeBase64url(record.payload, 1, 131072)));
-      return {
-        schemaVersion: record.schemaVersion,
-        retiredThroughSeconds: json.retiredThroughSeconds,
-        entries: json.entries.length,
-        tombstoned: json.entries.filter(entry => entry.tombstoned).length,
-      };
+      const decoded = decodeBase64url(record.payload, 1, 131072);
+      try {
+        const json = JSON.parse(new TextDecoder().decode(decoded));
+        return {
+          schemaVersion: record.schemaVersion,
+          retiredThroughSeconds: json.retiredThroughSeconds,
+          entries: json.entries.length,
+          tombstoned: json.entries.filter(entry => entry.tombstoned).length,
+        };
+      } finally {
+        wipeBytes(decoded);
+      }
     },
     stored: () => {
       requireOpen();
@@ -190,7 +330,12 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
     },
     export: async () => {
       requireOpen();
-      return Array.from(await backup.export(session.profileId));
+      const exported = await backup.export(session.profileId);
+      try {
+        return Array.from(exported);
+      } finally {
+        wipeBytes(exported);
+      }
     },
     restore: async bytes => {
       const payload = copyBackupBytes(bytes);
@@ -199,7 +344,7 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
         await open(receipt.newProfileId);
         return { receipt, sourceAbsent: await store.get(receipt.sourceProfileId) === undefined };
       } finally {
-        payload.fill(0);
+        wipeBytes(payload);
       }
     },
     lock: () => vault.lockAll(),
@@ -207,5 +352,11 @@ export async function createPeerReplayFixture({ store = new IndexedDbVaultStore(
 }
 
 if (typeof window === 'object' && window !== null && typeof indexedDB !== 'undefined') {
-  window.peerFixture = await createPeerReplayFixture({ store: new IndexedDbVaultStore(), cryptoProvider: crypto });
+  if (globalThis.isSecureContext !== true || typeof globalThis.crypto?.subtle?.digest !== 'function') {
+    throw new Error('PEER_FIXTURE_NATIVE_CRYPTO_UNAVAILABLE');
+  }
+  if ('ethereum' in globalThis || 'solana' in globalThis) {
+    throw new Error('PEER_FIXTURE_UNEXPECTED_WALLET');
+  }
+  window.peerFixture = await createPeerReplayFixture({ store: new IndexedDbVaultStore(), cryptoProvider: globalThis.crypto });
 }

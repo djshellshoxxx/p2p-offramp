@@ -16,6 +16,7 @@ import { registryFixture } from '../../../packages/security/test/lib/release-reg
 import { VaultStorageError } from '../../../packages/storage/src/idb-vault-store.ts';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+const DELETE_SENTINEL = Symbol('delete');
 
 async function withSecureContext(overrides, fn) {
   const saved = new Map();
@@ -30,7 +31,7 @@ async function withSecureContext(overrides, fn) {
       writable: true,
     });
     for (const [key, value] of Object.entries(overrides ?? {})) {
-      if (value === undefined) {
+      if (value === DELETE_SENTINEL) {
         delete globalThis[key];
       } else {
         Object.defineProperty(globalThis, key, {
@@ -51,6 +52,36 @@ async function withSecureContext(overrides, fn) {
       }
     }
   }
+}
+
+function makeDetachedUint8Array() {
+  const ab = new ArrayBuffer(4);
+  const view = new Uint8Array(ab);
+  structuredClone(ab, { transfer: [ab] });
+  return view;
+}
+
+function makeRevokedProxy(target) {
+  const rev = Proxy.revocable(target, {});
+  rev.revoke();
+  return rev.proxy;
+}
+
+function makeSpyCrypto(baseCrypto = webcrypto) {
+  const calls = { digest: 0, encrypt: 0, decrypt: 0, importKey: 0, deriveBits: 0, deriveKey: 0, getRandomValues: 0 };
+  const subtle = {
+    digest(...args) { calls.digest++; return baseCrypto.subtle.digest(...args); },
+    encrypt(...args) { calls.encrypt++; return baseCrypto.subtle.encrypt(...args); },
+    decrypt(...args) { calls.decrypt++; return baseCrypto.subtle.decrypt(...args); },
+    importKey(...args) { calls.importKey++; return baseCrypto.subtle.importKey(...args); },
+    deriveBits(...args) { calls.deriveBits++; return baseCrypto.subtle.deriveBits(...args); },
+    deriveKey(...args) { calls.deriveKey++; return baseCrypto.subtle.deriveKey(...args); },
+  };
+  const provider = {
+    getRandomValues(buf) { calls.getRandomValues++; return baseCrypto.getRandomValues(buf); },
+    subtle,
+  };
+  return { provider, calls };
 }
 
 async function buildG16Corpus() {
@@ -129,13 +160,15 @@ class InMemoryVaultStore {
   }
 }
 
-test('g16-browser: happy path returns deeply frozen attestation and rejects malformed corpus/hex/env', async () => {
+test('g16-browser: happy path returns deeply frozen attestation and rejects malformed env/corpus/proxies/hex', async () => {
   const corpus = await buildG16Corpus();
   const snapshot = JSON.stringify(corpus);
 
   const result = await withSecureContext({}, () => runG16BrowserQualification(corpus));
   assert.equal(Object.isFrozen(result), true);
   assert.equal(Object.isFrozen(result.groups), true);
+  assert.equal(result.runtime, 'dedicated-module-worker');
+  assert.ok(result.assertions > 50);
   assert.equal(result.testOnly, true);
   assert.equal(result.economicPreparationAllowed, false);
   assert.equal(result.privateDetailsReturned, false);
@@ -145,100 +178,131 @@ test('g16-browser: happy path returns deeply frozen attestation and rejects malf
   assert.equal(result.retainedPrivateEncodingVectors, 2);
   assert.equal(JSON.stringify(corpus), snapshot, 'caller corpus must remain unchanged');
 
-  // Non-secure context and unexpected wallet globals refused.
-  await assert.rejects(
-    () => withSecureContext({ isSecureContext: false }, () => runG16BrowserQualification(corpus)),
-    /^Error: G16_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
-  );
-  await assert.rejects(
-    () => withSecureContext({ ethereum: {} }, () => runG16BrowserQualification(corpus)),
-    /^Error: G16_BROWSER_UNEXPECTED_WALLET$/,
-  );
+  // Environment checks: non-secure context, undefined/deleted crypto, missing subtle.digest, both wallets.
+  for (const env of [
+    { isSecureContext: false },
+    { crypto: undefined },
+    { crypto: DELETE_SENTINEL },
+    { crypto: { subtle: {} } },
+  ]) {
+    await assert.rejects(
+      () => withSecureContext(env, () => runG16BrowserQualification(corpus)),
+      /^Error: G16_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
+    );
+  }
+  for (const wallet of [{ ethereum: {} }, { solana: {} }]) {
+    await assert.rejects(
+      () => withSecureContext(wallet, () => runG16BrowserQualification(corpus)),
+      /^Error: G16_BROWSER_UNEXPECTED_WALLET$/,
+    );
+  }
 
-  // Malformed corpus refused before running loops (no vacuous passes).
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(null)),
-    /^Error: G16_BROWSER_INVALID_CORPUS$/,
-  );
-  const emptyKeccak = structuredClone(corpus);
-  emptyKeccak.keccak.keccak256 = [];
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(emptyKeccak)),
-    /^Error: G16_BROWSER_INVALID_CORPUS$/,
-  );
-  const emptyPrivate = structuredClone(corpus);
-  emptyPrivate.private.privateAgreements = [];
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(emptyPrivate)),
-    /^Error: G16_BROWSER_INVALID_CORPUS$/,
-  );
-  const mismatchDigests = structuredClone(corpus);
-  mismatchDigests.nodeDigests.pop();
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(mismatchDigests)),
-    /^Error: G16_BROWSER_INVALID_CORPUS$/,
-  );
-  const badByte = structuredClone(corpus);
-  badByte.bundles[0].acceptances[0].signature[0] = 256;
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(badByte)),
-    /^Error: G16_BROWSER_INVALID_CORPUS$/,
-  );
+  // Hostile corpus inputs: null, array, live/revoked Proxy, getter (0 calls), nested nulls, sparse, -0, SAB, detached.
+  let getterCalls = 0;
+  const withGetter = structuredClone(corpus);
+  Object.defineProperty(withGetter, 'keccak', { enumerable: true, get() { getterCalls++; return corpus.keccak; } });
+  let proxyTraps = 0;
+  const liveProxy = new Proxy(structuredClone(corpus), {
+    get(t, k) { proxyTraps++; return t[k]; },
+  });
+  const nullVectors = structuredClone(corpus);
+  nullVectors.evm.vectors = [null, null, null, null, null, null];
+  const emptyKeccak = structuredClone(corpus); emptyKeccak.keccak.keccak256 = [];
+  const emptyPrivate = structuredClone(corpus); emptyPrivate.private.privateAgreements = [];
+  const mismatchDigests = structuredClone(corpus); mismatchDigests.nodeDigests.pop();
+  const badByte = structuredClone(corpus); badByte.bundles[0].acceptances[0].signature[0] = 256;
+  const negZero = structuredClone(corpus); negZero.bundles[0].acceptances[0].signature[0] = -0;
+  const sparseSig = structuredClone(corpus); delete sparseSig.bundles[0].acceptances[0].signature[0];
+  const sabSig = structuredClone(corpus); sabSig.bundles[0].acceptances[0].signature = new Uint8Array(new SharedArrayBuffer(65));
+  const detachedSig = structuredClone(corpus); detachedSig.bundles[0].acceptances[0].signature = makeDetachedUint8Array();
+  const sigProxy = structuredClone(corpus); sigProxy.bundles[0].acceptances[0].signature = makeRevokedProxy(new Uint8Array(65));
 
-  // Non-hex and odd-length hex in Ether Mail signature refused strictly instead of zero-coerced.
-  const badHex = structuredClone(corpus);
-  badHex.keccak.etherMail.signature.r = 'zz'.repeat(32);
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(badHex)),
-    /^Error: G16_BROWSER_INVALID_HEX$/,
-  );
-  const oddHex = structuredClone(corpus);
-  oddHex.keccak.etherMail.signature.r = 'a'.repeat(63);
-  await assert.rejects(
-    () => withSecureContext({}, () => runG16BrowserQualification(oddHex)),
-    /^Error: G16_BROWSER_INVALID_HEX$/,
-  );
+  for (const bad of [
+    null, [], makeRevokedProxy({}), liveProxy, withGetter, nullVectors,
+    emptyKeccak, emptyPrivate, mismatchDigests, badByte, negZero, sparseSig, sabSig, detachedSig, sigProxy,
+  ]) {
+    await assert.rejects(
+      () => withSecureContext({}, () => runG16BrowserQualification(bad)),
+      /^Error: G16_BROWSER_INVALID_CORPUS$/,
+    );
+  }
+  assert.equal(getterCalls, 0, 'corpus validator must never invoke getters');
+  assert.equal(proxyTraps, 0, 'corpus validator must never invoke live Proxy get trap');
+
+  // Strict hex checks: non-hex, odd length, wrong r/s split (30B + 34B != 32B + 32B), oversized.
+  for (const mutate of [
+    c => { c.keccak.etherMail.signature.r = 'zz'.repeat(32); },
+    c => { c.keccak.etherMail.signature.r = 'a'.repeat(63); },
+    c => { c.keccak.etherMail.signature.r = 'aa'.repeat(30); c.keccak.etherMail.signature.s = 'bb'.repeat(34); },
+    c => { c.keccak.etherMail.signature.r = 'aa'.repeat(2048); },
+  ]) {
+    const mutated = structuredClone(corpus);
+    mutate(mutated);
+    await assert.rejects(
+      () => withSecureContext({}, () => runG16BrowserQualification(mutated)),
+      /^Error: G16_BROWSER_INVALID_HEX$/,
+    );
+  }
 });
 
-test('release-browser: happy path returns frozen attestation and rejects bad env/corpus/hex/bytes', async () => {
+test('release-browser: happy path returns frozen attestation and rejects bad env/corpus/proxies/hex', async () => {
   const corpus = await buildReleaseCorpus();
 
   const result = await withSecureContext({}, () => runReleaseQualification(corpus));
   assert.equal(Object.isFrozen(result), true);
+  assert.equal(result.runtime, 'dedicated-module-worker');
   assert.equal(result.releaseEnabled, false);
   assert.equal(result.noSigningOrWallet, true);
   assert.ok(result.assertions > 40);
 
-  // Non-secure context & injected wallet globals refused.
-  await assert.rejects(
-    () => withSecureContext({ isSecureContext: false }, () => runReleaseQualification(corpus)),
-    /^Error: G15_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
-  );
-  await assert.rejects(
-    () => withSecureContext({ solana: {} }, () => runReleaseQualification(corpus)),
-    /^Error: G15_BROWSER_UNEXPECTED_WALLET$/,
-  );
+  // Environment checks: non-secure context, undefined/deleted crypto, missing digest/importKey/verify, both wallets.
+  for (const env of [
+    { isSecureContext: false },
+    { crypto: undefined },
+    { crypto: DELETE_SENTINEL },
+    { crypto: { subtle: { importKey() {}, verify() {} } } },
+    { crypto: { subtle: { digest() {}, verify() {} } } },
+    { crypto: { subtle: { digest() {}, importKey() {} } } },
+  ]) {
+    await assert.rejects(
+      () => withSecureContext(env, () => runReleaseQualification(corpus)),
+      /^Error: G15_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
+    );
+  }
+  for (const wallet of [{ ethereum: {} }, { solana: {} }]) {
+    await assert.rejects(
+      () => withSecureContext(wallet, () => runReleaseQualification(corpus)),
+      /^Error: G15_BROWSER_UNEXPECTED_WALLET$/,
+    );
+  }
 
-  // Malformed corpus refused strictly.
-  await assert.rejects(
-    () => withSecureContext({}, () => runReleaseQualification(null)),
-    /^Error: G15_BROWSER_INVALID_CORPUS$/,
-  );
-  const emptyAssets = structuredClone(corpus);
-  emptyAssets.assets = [];
-  await assert.rejects(
-    () => withSecureContext({}, () => runReleaseQualification(emptyAssets)),
-    /^Error: G15_BROWSER_INVALID_CORPUS$/,
-  );
-  const outOfRangeByte = structuredClone(corpus);
-  outOfRangeByte.manifestBytes[0] = -1;
-  await assert.rejects(
-    () => withSecureContext({}, () => runReleaseQualification(outOfRangeByte)),
-    /^Error: G15_BROWSER_INVALID_CORPUS$/,
-  );
+  // Adversarial corpus inputs.
+  let getterCalls = 0;
+  const getterCorpus = structuredClone(corpus);
+  Object.defineProperty(getterCorpus, 'channel', { enumerable: true, get() { getterCalls++; return 'x'; } });
+  const emptyAssets = structuredClone(corpus); emptyAssets.assets = [];
+  const outOfRangeByte = structuredClone(corpus); outOfRangeByte.manifestBytes[0] = -1;
+  const negZero = structuredClone(corpus); negZero.manifestBytes[0] = -0;
+  const sparseBytes = structuredClone(corpus); delete sparseBytes.manifestBytes[0];
+  const nonCloneable = structuredClone(corpus); nonCloneable.envelope.bad = () => {};
+  const arrayEnvelope = structuredClone(corpus); arrayEnvelope.envelope = [];
+  const sabBytes = structuredClone(corpus); sabBytes.manifestBytes = new Uint8Array(new SharedArrayBuffer(8));
+  const detachedEmptyAsset = structuredClone(corpus); detachedEmptyAsset.assets[0].bytes = makeDetachedUint8Array();
+  const oversized = structuredClone(corpus); oversized.manifestBytes = new Uint8Array(1024 * 1024 + 1);
 
-  // Malformed hex in publicVector refused strictly (no silent zeroing or TypeError on empty).
-  for (const broken of ['', 'abc', 'zz'.repeat(32)]) {
+  for (const bad of [
+    null, [], makeRevokedProxy({}), new Proxy(structuredClone(corpus), {}), getterCorpus,
+    emptyAssets, outOfRangeByte, negZero, sparseBytes, nonCloneable, arrayEnvelope, sabBytes, detachedEmptyAsset, oversized,
+  ]) {
+    await assert.rejects(
+      () => withSecureContext({}, () => runReleaseQualification(bad)),
+      /^Error: G15_BROWSER_INVALID_CORPUS$/,
+    );
+  }
+  assert.equal(getterCalls, 0);
+
+  // Strict hex checks: empty, odd, non-hex, wrong length ('aa' instead of 32B coordinate -> G15_BROWSER_INVALID_HEX, not DOMException).
+  for (const broken of ['', 'abc', 'zz'.repeat(32), 'aa', 'aa'.repeat(64)]) {
     const badVec = structuredClone(corpus);
     badVec.publicVector.x = broken;
     await assert.rejects(
@@ -253,86 +317,138 @@ test('release-locator-browser: happy path returns frozen attestation and rejects
 
   const result = await withSecureContext({}, () => runLocatorQualification(corpus));
   assert.equal(Object.isFrozen(result), true);
+  assert.equal(result.runtime, 'dedicated-module-worker');
   assert.equal(result.releaseEnabled, false);
   assert.equal(result.installationAllowed, false);
   assert.equal(result.locatorVerified, true);
   assert.equal(result.archiveVerified, true);
   assert.ok(result.checks >= 20);
 
-  // Non-secure context & injected wallet globals refused.
+  // Environment checks: non-secure context, undefined/deleted crypto, missing digest/importKey/verify, both wallets.
+  for (const env of [
+    { isSecureContext: false },
+    { crypto: undefined },
+    { crypto: DELETE_SENTINEL },
+    { crypto: { subtle: { digest() {} } } },
+    { crypto: { subtle: { digest() {}, importKey() {} } } },
+  ]) {
+    await assert.rejects(
+      () => withSecureContext(env, () => runLocatorQualification(corpus)),
+      /^Error: LOCATOR_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
+    );
+  }
+  for (const wallet of [{ ethereum: {} }, { solana: {} }]) {
+    await assert.rejects(
+      () => withSecureContext(wallet, () => runLocatorQualification(corpus)),
+      /^Error: LOCATOR_BROWSER_UNEXPECTED_WALLET$/,
+    );
+  }
+
+  // Adversarial corpus inputs.
+  const badBytes = structuredClone(corpus); badBytes.locatorBytes[0] = 300;
+  const badArchive = structuredClone(corpus); badArchive.archive = 'not-bytes';
+  const negZero = structuredClone(corpus); negZero.locatorBytes[0] = -0;
+  const sparse = structuredClone(corpus); delete sparse.locatorBytes[0];
+  const sab = structuredClone(corpus); sab.locatorBytes = new Uint8Array(new SharedArrayBuffer(8));
+  const detached = structuredClone(corpus); detached.assets[0].bytes = makeDetachedUint8Array();
+  const oversized = structuredClone(corpus); oversized.locatorBytes = new Uint8Array(1024 * 1024 + 1);
+  const arrayKey = structuredClone(corpus); arrayKey.key = [];
+
+  for (const bad of [
+    null, [], makeRevokedProxy({}), new Proxy(structuredClone(corpus), {}),
+    badBytes, badArchive, negZero, sparse, sab, detached, oversized, arrayKey,
+  ]) {
+    await assert.rejects(
+      () => withSecureContext({}, () => runLocatorQualification(bad)),
+      /^Error: LOCATOR_BROWSER_INVALID_CORPUS$/,
+    );
+  }
+
+  // Unexpected success on an expectError check (valid envelope passed as wrongDomainEnvelope -> result.ok === true, result.error === undefined)
+  // proves expectError throws LOCATOR_BROWSER_ORACLE instead of raw TypeError on undefined .error.code.
+  const unexpectedOkOnErrorCheck = structuredClone(corpus);
+  unexpectedOkOnErrorCheck.wrongDomainEnvelope = structuredClone(corpus.envelope);
   await assert.rejects(
-    () => withSecureContext({ isSecureContext: false }, () => runLocatorQualification(corpus)),
-    /^Error: LOCATOR_BROWSER_NATIVE_CRYPTO_UNAVAILABLE$/,
-  );
-  await assert.rejects(
-    () => withSecureContext({ ethereum: {} }, () => runLocatorQualification(corpus)),
-    /^Error: LOCATOR_BROWSER_UNEXPECTED_WALLET$/,
+    () => withSecureContext({}, () => runLocatorQualification(unexpectedOkOnErrorCheck)),
+    /^Error: LOCATOR_BROWSER_ORACLE$/,
   );
 
-  // Malformed corpus and out-of-range byte arrays refused.
+  // Tampered locatorBytes causes expectOk to receive { ok: false } -> throws LOCATOR_BROWSER_ORACLE instead of TypeError on .value.
+  const badLocator = structuredClone(corpus);
+  badLocator.locatorBytes[0] ^= 1;
   await assert.rejects(
-    () => withSecureContext({}, () => runLocatorQualification(null)),
-    /^Error: LOCATOR_BROWSER_INVALID_CORPUS$/,
-  );
-  const badBytes = structuredClone(corpus);
-  badBytes.locatorBytes[0] = 300;
-  await assert.rejects(
-    () => withSecureContext({}, () => runLocatorQualification(badBytes)),
-    /^Error: LOCATOR_BROWSER_INVALID_CORPUS$/,
-  );
-  const badArchive = structuredClone(corpus);
-  badArchive.archive = 'not-bytes';
-  await assert.rejects(
-    () => withSecureContext({}, () => runLocatorQualification(badArchive)),
-    /^Error: LOCATOR_BROWSER_INVALID_CORPUS$/,
-  );
-
-  // Tampered dagPb envelope fails with explicit oracle error (not raw TypeError on undefined .error/.value).
-  const badDagPb = structuredClone(corpus);
-  badDagPb.dagPbBytes[0] ^= 1;
-  await assert.rejects(
-    () => withSecureContext({}, () => runLocatorQualification(badDagPb)),
-    /^Error: LOCATOR_BROWSER_ORACLE/,
+    () => withSecureContext({}, () => runLocatorQualification(badLocator)),
+    /^Error: LOCATOR_BROWSER_ORACLE$/,
   );
 });
 
-test('peer-replay-browser: import is inert in Node, factory enforces strict validation, frozen surface, and full replay/lock lifecycle', async () => {
+test('peer-replay-browser: inert Node import, strict factory/cryptoProvider wiring, session cleanup, and full replay/lock lifecycle', async () => {
   const mod = await import('../../../scripts/fixtures/peer-replay-browser.mjs');
   assert.equal(typeof mod.createPeerReplayFixture, 'function');
   assert.equal(typeof mod.parseHex0xBytes, 'function');
   assert.equal(globalThis.window, undefined, 'importing in Node must not touch window');
 
-  // Strict hex parser refuses non-0x, empty, odd, non-hex, whitespace, and non-strings.
+  // Strict hex parser refuses non-0x, empty, odd, non-hex, whitespace, oversized, and non-strings.
   assert.deepEqual(Array.from(mod.parseHex0xBytes('0x0aFF')), [0x0a, 0xff]);
-  for (const bad of ['', '0x', '0x1', '0xzz', 'abcd', ' 0xaa', 123, null]) {
-    assert.throws(() => mod.parseHex0xBytes(bad), /PEER_FIXTURE_INVALID_HEX/);
+  for (const bad of ['', '0x', '0x1', '0xzz', 'abcd', ' 0xaa', '0x' + 'aa'.repeat(1025), 123, null]) {
+    assert.throws(() => mod.parseHex0xBytes(bad), /^Error: PEER_FIXTURE_INVALID_HEX$/);
   }
 
+  // Factory rejects null, malformed options, getters, revoked Proxy, incomplete store/cryptoProvider.
+  let optGetterCalls = 0;
+  const optGetter = {};
+  Object.defineProperty(optGetter, 'store', { enumerable: true, get() { optGetterCalls++; return new InMemoryVaultStore(); } });
+  for (const badOpts of [
+    null, [], 'bad', makeRevokedProxy({}), optGetter,
+    { store: {} },
+    { store: new InMemoryVaultStore(), cryptoProvider: {} },
+    { store: new InMemoryVaultStore(), cryptoProvider: webcrypto, unexpected: true },
+  ]) {
+    await assert.rejects(() => mod.createPeerReplayFixture(badOpts), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+  }
+  assert.equal(optGetterCalls, 0);
+
+  // Injected cryptoProvider must be wired through EncryptedBackupService as well as EncryptedVaultService (M1).
+  const spy = makeSpyCrypto(webcrypto);
   const store = new InMemoryVaultStore();
-  const fixture = await mod.createPeerReplayFixture({ store, cryptoProvider: webcrypto });
+  const fixture = await mod.createPeerReplayFixture({ store, cryptoProvider: spy.provider });
   assert.equal(Object.isFrozen(fixture), true);
 
   // Pre-open guards throw descriptive error instead of TypeError.
   for (const op of ['admit', 'tombstone', 'admitScoped', 'tombstoneScoped', 'status', 'ledgerState', 'stored', 'export']) {
-    await assert.rejects(async () => fixture[op](), /PEER_FIXTURE_NOT_OPENED/);
+    await assert.rejects(async () => fixture[op](), /^Error: PEER_FIXTURE_NOT_OPENED$/);
   }
 
-  // Bad parameters refused.
-  await assert.rejects(() => fixture.open(''), /PEER_FIXTURE_INVALID_INPUT/);
-  await assert.rejects(() => fixture.open(42), /PEER_FIXTURE_INVALID_INPUT/);
-  for (const badBytes of [null, [], [256], [-1], [NaN], ['a'], new Uint8Array(0)]) {
-    await assert.rejects(() => fixture.restore(badBytes), /PEER_FIXTURE_INVALID_INPUT/);
+  // Bad parameters and adversarial backup byte inputs refused strictly.
+  await assert.rejects(() => fixture.open(''), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+  await assert.rejects(() => fixture.open(42), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+  const sparseBackup = [1, 2, 3]; delete sparseBackup[1];
+  for (const badBytes of [
+    null, [], [256], [-1], [-0], [NaN], [1.5], ['a'], sparseBackup,
+    new Uint8Array(0),
+    new Uint8Array(1024 * 1024 + 1),
+    new Uint8Array(new SharedArrayBuffer(16)),
+    makeDetachedUint8Array(),
+    makeRevokedProxy([1, 2]),
+    new Proxy([1, 2], {}),
+  ]) {
+    await assert.rejects(() => fixture.restore(badBytes), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
   }
 
+  // Re-opening/re-creating cleans up previous session cleanly (M2).
+  const firstProfileId = await fixture.create();
   const profileId = await fixture.create();
-  assert.equal(typeof profileId, 'string');
-  assert.ok(profileId.length > 0);
+  assert.notEqual(profileId, firstProfileId);
+  await fixture.open(profileId);
 
-  await assert.rejects(() => fixture.admitScoped('not-digits'), /PEER_FIXTURE_INVALID_INPUT/);
-  await assert.rejects(() => fixture.tombstoneScoped('-5'), /PEER_FIXTURE_INVALID_INPUT/);
-  await assert.rejects(() => fixture.status('12.5'), /PEER_FIXTURE_INVALID_INPUT/);
+  // Seconds validation refuses leading zeros, non-digits, negatives, decimals, and > u64 max (L2).
+  for (const badSec of ['not-digits', '-5', '12.5', '01', '18446744073709551616']) {
+    await assert.rejects(() => fixture.admitScoped(badSec), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+    await assert.rejects(() => fixture.tombstoneScoped(badSec), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+    await assert.rejects(() => fixture.status(badSec), /^Error: PEER_FIXTURE_INVALID_INPUT$/);
+  }
 
-  // Full EOA admission, duplicate, tombstone, export, restore, and lock -> LOCKED contract.
+  // Full EOA admission, duplicate, tombstone, export, restore (verifying injected cryptoProvider used), and lock -> LOCKED.
   const admitted = await fixture.admit();
   assert.equal(admitted.ok, true);
   const dup = await fixture.admit();
@@ -344,12 +460,18 @@ test('peer-replay-browser: import is inert in Node, factory enforces strict vali
   assert.equal(afterTomb.ok, false);
   assert.equal(afterTomb.error.code, 'CONFLICT');
 
+  const digestsBeforeExport = spy.calls.digest;
   const exported = await fixture.export();
   assert.ok(Array.isArray(exported) && exported.length > 0);
+  assert.ok(spy.calls.digest > digestsBeforeExport, 'export() must use injected cryptoProvider');
+
+  const spyRestore = makeSpyCrypto(webcrypto);
   const freshStore = new InMemoryVaultStore();
-  const restoredFixture = await mod.createPeerReplayFixture({ store: freshStore, cryptoProvider: webcrypto });
+  const restoredFixture = await mod.createPeerReplayFixture({ store: freshStore, cryptoProvider: spyRestore.provider });
+  const digestsBeforeRestore = spyRestore.calls.digest;
   const restored = await restoredFixture.restore(exported);
   assert.equal(restored.sourceAbsent, true);
+  assert.ok(spyRestore.calls.digest > digestsBeforeRestore, 'restore() must use injected cryptoProvider');
   const restoredAdmit = await restoredFixture.admit();
   assert.equal(restoredAdmit.ok, false);
   assert.equal(restoredAdmit.error.code, 'CONFLICT');
