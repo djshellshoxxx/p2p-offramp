@@ -25,7 +25,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { existsSync, statSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { chmod, lstat, mkdir, mkdtemp, readFile, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
@@ -64,8 +64,13 @@ import {
   classifyPartition,
   classifyWholeTarget,
   literalImports,
+  processBounded,
+  bridge,
+  verifyTools,
+  recheckTools,
   validateProbe,
   nativeWitness,
+  guardPredicates,
   guardOutcome,
   applyGuardControls,
   evidenceDirectory,
@@ -147,36 +152,35 @@ async function withTempDir(prefix, fn) {
 // ============================================================================
 // TEST 1: scripts/portal/policy.mjs & scripts/portal/build.mjs
 // ============================================================================
-test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/CSP/link grammar, verifyPortalDirectory, and buildPortal CLI invariants', async () => {
+test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/CSP/link grammar, verifyPortalDirectory, and buildPortal CLI invariants', async t => {
   const seed = 0x10310001;
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=portal-build-policy`;
 
-  // 1. Policy constants: frozen, scriptless, zero connect/worker/frame/object authority, exact recipe format.
+  // 1. Policy constants: exact literal values (zero circular derivation, H3) + deep freeze on PORTAL_DOWNLOADS (L2).
   assert.equal(Object.isFrozen(PORTAL_HEADERS), true, `${tag}: PORTAL_HEADERS is frozen`);
   assert.equal(Object.isFrozen(PORTAL_DOWNLOADS), true, `${tag}: PORTAL_DOWNLOADS is frozen`);
-  for (const dir of [
-    "default-src 'none'",
-    "script-src 'none'",
-    "style-src 'self'",
-    "connect-src 'none'",
-    "img-src 'none'",
-    "font-src 'none'",
-    "worker-src 'none'",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "form-action 'none'",
-    "frame-src 'none'",
-  ]) {
-    assert.equal(PORTAL_META_CSP.split('; ').includes(dir), true, `${tag} dir=${dir}: PORTAL_META_CSP locks directive`);
-  }
-  assert.equal(PORTAL_META_CSP.includes('frame-ancestors'), false, `${tag}: meta CSP omits unsupported frame-ancestors`);
-  assert.equal(PORTAL_HEADERS['Content-Security-Policy'], `${PORTAL_META_CSP}; frame-ancestors 'none'`, `${tag}: header CSP extends meta CSP with frame-ancestors none`);
+  assert.equal(PORTAL_DOWNLOADS.every(Object.isFrozen), true, `${tag}: every PORTAL_DOWNLOADS entry is frozen (L2)`);
+  const LITERAL_META_CSP = "default-src 'none'; script-src 'none'; style-src 'self'; connect-src 'none'; img-src 'none'; font-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
+  const LITERAL_HEADER_CSP = "default-src 'none'; script-src 'none'; style-src 'self'; connect-src 'none'; img-src 'none'; font-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'";
+  const LITERAL_RECIPE =
+    '/*\n' +
+    `  Content-Security-Policy: ${LITERAL_HEADER_CSP}\n` +
+    '  Referrer-Policy: no-referrer\n' +
+    '  X-Content-Type-Options: nosniff\n' +
+    '  X-Frame-Options: DENY\n';
+  assert.equal(PORTAL_META_CSP, LITERAL_META_CSP, `${tag}: PORTAL_META_CSP equals exact 11-directive scriptless literal (H3)`);
+  assert.equal(PORTAL_META_CSP.split('; ').length, 11, `${tag}: PORTAL_META_CSP has exactly 11 directives (H3)`);
+  assert.deepEqual(
+    Object.keys(PORTAL_HEADERS),
+    ['Content-Security-Policy', 'Referrer-Policy', 'X-Content-Type-Options', 'X-Frame-Options'],
+    `${tag}: PORTAL_HEADERS exposes exact 4 header keys without extras (H3)`,
+  );
+  assert.equal(PORTAL_HEADERS['Content-Security-Policy'], LITERAL_HEADER_CSP, `${tag}: header CSP equals exact literal (H3)`);
   assert.equal(PORTAL_HEADERS['Referrer-Policy'], 'no-referrer', `${tag}: Referrer-Policy is no-referrer`);
   assert.equal(PORTAL_HEADERS['X-Content-Type-Options'], 'nosniff', `${tag}: X-Content-Type-Options is nosniff`);
   assert.equal(PORTAL_HEADERS['X-Frame-Options'], 'DENY', `${tag}: X-Frame-Options is DENY`);
-  const expectedRecipe = `/*\n${Object.entries(PORTAL_HEADERS).map(([k, v]) => `  ${k}: ${v}`).join('\n')}\n`;
-  assert.equal(PORTAL_HEADER_RECIPE, expectedRecipe, `${tag}: PORTAL_HEADER_RECIPE exact serialization`);
+  assert.equal(PORTAL_HEADER_RECIPE, LITERAL_RECIPE, `${tag}: PORTAL_HEADER_RECIPE equals exact literal serialization (H3)`);
 
   // 2. sha256 oracle across 40 seeded random buffers (0..2048 bytes).
   for (let i = 0; i < 40; i++) {
@@ -185,7 +189,7 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
     assert.equal(portalSha256(bytes), sha256Hex(bytes), `${tag} i=${i}: sha256 matches independent node:crypto oracle`);
   }
 
-  // 3. readPortalSource allowlist acceptance & adversarial path refusal.
+  // 3. readPortalSource allowlist acceptance, adversarial path refusal, and mocked symlink / TOCTOU guards (M4).
   const allowlisted = [
     ...PORTAL_DOWNLOADS.map(item => item.source),
     'apps/portal/index.html',
@@ -212,6 +216,49 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
     `random/${randHex(rng, 8)}.txt`,
   ]) {
     await assert.rejects(() => readPortalSource(badPath), { message: 'PORTAL_SOURCE_PATH' }, `${tag} bad=${badPath}: readPortalSource rejects non-allowlisted path`);
+  }
+  // M4: readPortalSource symlink rejection (build.mjs:34) via scoped lstat mock.
+  {
+    const targetPath = resolve(ROOT, 'apps/portal/index.html');
+    const origLstat = fsPromises.lstat;
+    const mockLstat = t.mock.method(fsPromises, 'lstat', async (p, ...args) => {
+      if (resolve(String(p)) === targetPath) return { isSymbolicLink: () => true };
+      return origLstat(p, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(() => readPortalSource('apps/portal/index.html'), { message: 'PORTAL_SOURCE_SYMLINK' }, `${tag}: readPortalSource rejects symlink component (M4)`);
+    } finally {
+      mockLstat.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+  // M4: readRegularFile TOCTOU check (build.mjs:50) via scoped open mock shifting mtimeNs between stats.
+  {
+    const targetPath = resolve(ROOT, 'apps/portal/index.html');
+    const origOpen = fsPromises.open;
+    const mockOpen = t.mock.method(fsPromises, 'open', async (p, ...args) => {
+      if (resolve(String(p)) !== targetPath) return origOpen(p, ...args);
+      const handle = await origOpen(p, ...args);
+      let statCalls = 0;
+      const origStat = handle.stat.bind(handle);
+      handle.stat = async opts => {
+        const st = await origStat(opts);
+        statCalls++;
+        if (statCalls >= 2) {
+          return { ...st, isFile: () => true, size: st.size, mtimeNs: st.mtimeNs + 1n, ctimeNs: st.ctimeNs };
+        }
+        return st;
+      };
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(() => readPortalSource('apps/portal/index.html'), { message: 'PORTAL_SOURCE_CHANGED' }, `${tag}: readRegularFile rejects concurrent mtimeNs drift (M4)`);
+    } finally {
+      mockOpen.mock.restore();
+      syncBuiltinESMExports();
+    }
   }
 
   // 4. buildPortal determinism, validatePortalFiles exhaustive mutations, verifyPortalDirectory non-shadowed checks & CLI!
@@ -312,6 +359,7 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
       ['p-valueless-id', '<p id>ok</p>'],
       ['p-download', '<p download>ok</p>'],
       ['unquoted-attr', '<a href=./portal.css>ok</a>'],
+      ['unquoted-download-parse', '<a download=./portal.css>ok</a>'],
     ]) {
       const html = spliceOnce(baseHtml, '</main>', `${snippet}</main>`);
       assert.throws(
@@ -321,7 +369,7 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
       );
     }
 
-    // 4e. CSP / style / CSS / _headers policy checks (PORTAL_POLICY).
+    // 4e. CSP / style / CSS / _headers policy checks (PORTAL_POLICY) + non-HTML inspectArtifactFiles defense (H4, build.mjs:93).
     const metaTag = `<meta http-equiv="Content-Security-Policy" content="${PORTAL_META_CSP.split("'").join('&#39;')}">`;
     assert.equal(baseHtml.includes(metaTag), true, `${tag}: baseline HTML contains exact escaped meta CSP`);
     assert.throws(
@@ -358,8 +406,13 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
       { message: 'PORTAL_POLICY' },
       `${tag}: modified _headers recipe rejected`,
     );
+    assert.throws(
+      () => validatePortalFiles({ ...baseFiles, 'portal.css': Buffer.from(`${baseCss}\n/*# sourceMappingURL=x.map */\n`) }),
+      { message: 'ARTIFACT_POLICY: portal.css' },
+      `${tag}: inspectArtifactFiles rejects sourceMappingURL in non-HTML portal asset (build.mjs:93, H4)`,
+    );
 
-    // 4f. Link resolution checks (PORTAL_LINK): valid fragment & ./portal-build.json allowed; missing fragment, external URL, protocol-relative, missing file refused!
+    // 4f. Link resolution checks (PORTAL_LINK / ARTIFACT_PATH): valid fragment & ./portal-build.json allowed; missing fragment, external URL, protocol-relative, missing file, traversal refused!
     const validExtraLinksHtml = spliceOnce(
       baseHtml,
       '</main>',
@@ -380,6 +433,11 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
         `${tag} href=${label}: invalid link refused`,
       );
     }
+    assert.throws(
+      () => validatePortalFiles({ ...baseFiles, 'index.html': Buffer.from(spliceOnce(baseHtml, '</main>', '<p><a href="./../secret">escape</a></p></main>')) }),
+      /ARTIFACT_PATH/,
+      `${tag}: ./../secret link rejected by safeArtifactPath (build.mjs:89, L2)`,
+    );
 
     // 4g. verifyPortalDirectory: EVERY report flag mutation rejected (PORTAL_REPORT_MISMATCH).
     for (const [field, badVal] of [
@@ -398,12 +456,19 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
       );
     }
 
-    // 4h. Non-shadowed verifyPortalDirectory checks (rewrite portal-build.json to match mutated report so line 114 passes and lines 116-121 are directly exercised!).
+    // 4h. Non-shadowed verifyPortalDirectory checks (on-disk report byte tamper at :114, lines 116-121, interior symlink at :106, readRegularFile limits at :42).
     const copyBuild = async name => {
       const dst = join(dir, name);
       await buildPortal({ outDir: dst });
       return dst;
     };
+    {
+      // H4 (:114): valid report object in caller, tampered on-disk portal-build.json bytes -> ONLY !reportBytes.equals(...) catches this!
+      const d0 = await copyBuild('v-tampered-report');
+      const tamperedOnDisk = { ...builtA.report, sourceCommit: 'f'.repeat(40) };
+      await writeFile(join(d0, 'portal-build.json'), `${JSON.stringify(tamperedOnDisk, null, 2)}\n`);
+      await assert.rejects(() => verifyPortalDirectory(d0, builtA.report), { message: 'PORTAL_REPORT_MISMATCH' }, `${tag}: tampered on-disk portal-build.json rejected by exact byte equality (build.mjs:114, H4)`);
+    }
     {
       const d1 = await copyBuild('v-len');
       const r1 = { ...builtA.report, assets: builtA.report.assets.slice(0, -1) };
@@ -449,8 +514,51 @@ test('PBT: portal policy, readPortalSource, validatePortalFiles closed HTML/CSS/
       await symlink(outA, linkDir);
       await assert.rejects(() => verifyPortalDirectory(linkDir, builtA.report), { message: 'PORTAL_ARTIFACT_SYMLINK' }, `${tag}: top-level symlink directory rejected`);
     }
+    {
+      // H4 (:106): interior file symlink rejected inside walk()!
+      const d7 = await copyBuild('v-symlink-interior');
+      await rm(join(d7, 'downloads/BasicEscrow.json'));
+      await symlink(join(d7, 'index.html'), join(d7, 'downloads/BasicEscrow.json'));
+      await assert.rejects(() => verifyPortalDirectory(d7, builtA.report), { message: 'PORTAL_ARTIFACT_SYMLINK' }, `${tag}: interior artifact symlink rejected (build.mjs:106, H4)`);
+    }
+    {
+      // M4 (:42): readRegularFile size bounds (0 bytes & MAX_BYTES + 1)!
+      const d8 = await copyBuild('v-empty-file');
+      await writeFile(join(d8, 'downloads/BasicEscrow.json'), Buffer.alloc(0));
+      await assert.rejects(() => verifyPortalDirectory(d8, builtA.report), { message: 'PORTAL_SOURCE_LIMIT' }, `${tag}: 0-byte portal artifact rejected by readRegularFile (build.mjs:42, M4)`);
+      await writeFile(join(d8, 'downloads/BasicEscrow.json'), Buffer.alloc(1024 * 1024 + 1, 0x20));
+      await assert.rejects(() => verifyPortalDirectory(d8, builtA.report), { message: 'PORTAL_SOURCE_LIMIT' }, `${tag}: >1 MiB portal artifact rejected by readRegularFile (build.mjs:42, M4)`);
+    }
 
-    // 4i. CLI entrypoint: valid --out succeeds; positional arg / unknown flag / existing --out refused cleanly!
+    // 4i. M4 (:166): Failed buildPortal preserves a concurrently replaced directory (inode/dev guard) while deleting its own incomplete directory!
+    {
+      const ownedOut = join(dir, 'cleanup-owned');
+      const swappedOut = join(dir, 'cleanup-swapped');
+      const retiredOut = join(dir, 'cleanup-retired');
+      const origWriteFile = fsPromises.writeFile;
+      const mockWrite = t.mock.method(fsPromises, 'writeFile', async (p, ...args) => {
+        if (String(p) === join(ownedOut, 'downloads/BasicEscrow.json')) throw new Error('INJECTED_OWNED_FAIL');
+        if (String(p) === join(swappedOut, 'downloads/BasicEscrow.json')) {
+          await fsPromises.rename(swappedOut, retiredOut);
+          await fsPromises.mkdir(swappedOut);
+          await origWriteFile(join(swappedOut, 'KEEP.txt'), 'preserve-me', { flag: 'wx' });
+          throw new Error('INJECTED_SWAP_FAIL');
+        }
+        return origWriteFile(p, ...args);
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(() => buildPortal({ outDir: ownedOut }), { message: 'INJECTED_OWNED_FAIL' }, `${tag}: owned failed build propagates write error`);
+        await assert.rejects(() => lstat(ownedOut), err => err?.code === 'ENOENT', `${tag}: owned incomplete directory removed on failure (M4)`);
+        await assert.rejects(() => buildPortal({ outDir: swappedOut }), { message: 'INJECTED_SWAP_FAIL' }, `${tag}: swapped failed build propagates write error`);
+        assert.equal(await readFile(join(swappedOut, 'KEEP.txt'), 'utf8'), 'preserve-me', `${tag}: replacement directory owned by another op preserved via dev/ino check (build.mjs:166, M4)`);
+      } finally {
+        mockWrite.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+
+    // 4j. CLI entrypoint: valid --out succeeds; positional arg / unknown flag / existing --out refused cleanly!
     const buildCli = resolve(ROOT, 'scripts/portal/build.mjs');
     const cliOut = join(dir, 'cli-portal');
     const okCli = spawnSync(process.execPath, [buildCli, '--out', cliOut], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
@@ -571,7 +679,20 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   assert.equal(classifyProperty({ errors: [safeA, safeB] }, 'M.sol', spanA, false, [spanB]).result, 'PROVED_UNDER_DECLARED_MODEL', `${tag}: declared sibling diagnostic allowed`);
   assert.equal(classifyProperty({ errors: [safeA, safeB] }, 'M.sol', spanA, false, []).result, 'PROOF_UNKNOWN', `${tag}: undeclared sibling diagnostic blocks`);
 
-  // Every single branch of ABSTRACTION_TEXT blocks even when paired with safeA!
+  // H2: locatedAt filename binding (evm.mjs:51) & direct classifyProperty incomplete=true guard (evm.mjs:59)!
+  const foreignFileDiag = mkDiag('9576', 'info', 'Foreign.sol', spanA, 'CHC: Assertion violation check is safe!');
+  assert.equal(classifyProperty({ errors: [foreignFileDiag] }, 'M.sol', spanA).result, 'PROOF_UNKNOWN', `${tag}: foreign-file 9576 at matching byte span never proves (evm.mjs:51, H2)`);
+  assert.equal(classifyProperty({ errors: [foreignFileDiag] }, 'M.sol', spanA).toolReported, 'UNPROVED', `${tag}: foreign-file diagnostic does not match target span (H2)`);
+  assert.equal(classifyProperty({ errors: [safeA] }, 'M.sol', spanA, true).result, 'PROOF_UNKNOWN', `${tag}: direct classifyProperty incomplete=true blocks 9576 (evm.mjs:59, H2)`);
+  assert.equal(classifyProperty({ errors: [violA] }, 'M.sol', spanA, true).result, 'PROOF_UNKNOWN', `${tag}: direct classifyProperty incomplete=true blocks 6328 (evm.mjs:59, H2)`);
+
+  // H1: Unshadowed ABSTRACTION_TEXT second-net check (evm.mjs:57):
+  // Use declared sibling diagnostics whose targetReading(...) !== null so expected(error) === true and ONLY ABSTRACTION_TEXT blocks!
+  const siblingMight = mkDiag('6328', 'warning', 'M.sol', spanB, 'CHC: Assertion violation might happen here.');
+  const siblingMightOut = classifyProperty({ errors: [safeA, siblingMight] }, 'M.sol', spanA, false, [spanB]);
+  assert.equal(siblingMightOut.result, 'PROOF_UNKNOWN', `${tag}: declared sibling 6328 might-happen blocked solely by ABSTRACTION_TEXT (evm.mjs:57, H1)`);
+  assert.equal(siblingMightOut.unsupported.length, 1, `${tag}: declared sibling might-happen recorded in unsupported (H1)`);
+
   const abstractionPhrases = [
     'does not yet support this type',
     'does not yet implement opcode',
@@ -592,10 +713,11 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   ];
   for (const phrase of abstractionPhrases) {
     assert.equal(ABSTRACTION_TEXT.test(phrase), true, `${tag} phrase=${phrase}: matches ABSTRACTION_TEXT`);
-    // Attach the phrase even on a declared sibling span -> ABSTRACTION_TEXT second net MUST still block!
-    const siblingWithAbstraction = mkDiag('6328', 'warning', 'M.sol', spanB, phrase);
+    // Prefix with valid 9576 safe wording on declared sibling spanB so targetReading !== null and expected() === true -> ONLY ABSTRACTION_TEXT blocks!
+    const siblingWithAbstraction = mkDiag('9576', 'info', 'M.sol', spanB, `CHC: Assertion violation check is safe! ${phrase}`);
     const out = classifyProperty({ errors: [safeA, siblingWithAbstraction] }, 'M.sol', spanA, false, [spanB]);
-    assert.equal(out.result, 'PROOF_UNKNOWN', `${tag} phrase=${phrase}: abstraction wording blocks even on sibling span`);
+    assert.equal(out.result, 'PROOF_UNKNOWN', `${tag} phrase=${phrase}: ABSTRACTION_TEXT second net blocks declared safe-prefix sibling (evm.mjs:57, H1)`);
+    assert.equal(out.unsupported.length, 1, `${tag} phrase=${phrase}: sibling abstraction diagnostic captured in unsupported (H1)`);
   }
 
   // classifyBridge clean-work gate: every single dirty bit forces PROOF_UNKNOWN regardless of sat/unsat polarity!
@@ -631,7 +753,7 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
     assert.equal(classifyBridge(work, 'M.sol', spanA).result, 'PROOF_UNKNOWN', `${tag} dirty=${label}: dirty bridge work forced to PROOF_UNKNOWN`);
   }
 
-  // classifyWholeTarget + validateProbe
+  // classifyWholeTarget + validateProbe (including >2 queries check for M3)
   const probeSafeSpan = assertionSpan(PROBE_SOURCE, 'assert(x == x);');
   const probeUnsafeSpan = assertionSpan(PROBE_SOURCE, 'assert(x != 7);');
   const probeErrors = [
@@ -643,14 +765,15 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   const probeVal = validateProbe(mkCleanWork(probeErrors, ['sat', 'unsat']), PROBE_SOURCE);
   assert.equal(probeVal.safe.result, 'PROVED_UNDER_DECLARED_MODEL', `${tag}: validateProbe confirms safe probe`);
   assert.equal(probeVal.unsafe.result, 'COUNTEREXAMPLE_FOUND', `${tag}: validateProbe confirms unsafe probe`);
-  assert.throws(() => validateProbe(mkCleanWork(probeErrors, ['sat']), PROBE_SOURCE), { message: 'TOOL_PROBE_INCOMPLETE' }, `${tag}: validateProbe requires exactly 2 queries`);
+  assert.throws(() => validateProbe(mkCleanWork(probeErrors, ['sat']), PROBE_SOURCE), { message: 'TOOL_PROBE_INCOMPLETE' }, `${tag}: validateProbe rejects <2 queries`);
+  assert.throws(() => validateProbe(mkCleanWork(probeErrors, ['sat', 'unsat', 'sat']), PROBE_SOURCE), { message: 'TOOL_PROBE_INCOMPLETE' }, `${tag}: validateProbe rejects >2 queries (evm.mjs:207, M3)`);
   assert.throws(
     () => validateProbe(mkCleanWork([probeErrors[0], { ...probeErrors[1], errorCode: '9576', message: 'CHC: Assertion violation check is safe!' }], ['sat', 'unsat']), PROBE_SOURCE),
     { message: 'TOOL_PROBE_BINDING_FAILED' },
     `${tag}: validateProbe rejects unsafe probe misclassified as safe`,
   );
 
-  // 6. partitionBinding against real checked-in CanonicalRefinement.t.sol, partitions, and properties.json!
+  // 6. partitionBinding against real checked-in CanonicalRefinement.t.sol, partitions, and properties.json (plus M3 spec pinning checks)!
   const originalModel = await readFile(resolve(ROOT, 'contracts/evm/formal/CanonicalRefinement.t.sol'), 'utf8');
   const propertiesSpec = JSON.parse(await readFile(resolve(ROOT, 'contracts/evm/formal/properties.json'), 'utf8'));
   for (const target of PARTITION_TARGETS) {
@@ -667,9 +790,26 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
     assert.throws(() => partitionBinding(target.id, `${partSrc} `, originalModel, propertiesSpec), { message: 'PARTITION_BINDING_MISMATCH' }, `${tag} part=${target.id}: trailing space mutation refused`);
     assert.throws(() => partitionBinding(target.id, partSrc, `${originalModel}\n`, propertiesSpec), { message: 'PARTITION_BINDING_MISMATCH' }, `${tag} part=${target.id}: original model hash drift refused`);
   }
+  const firstPartSrc = await readFile(resolve(ROOT, 'contracts/evm', PARTITION_TARGETS[0].source), 'utf8');
+  assert.throws(
+    () => partitionBinding(PARTITION_TARGETS[0].id, firstPartSrc, originalModel, {
+      ...propertiesSpec,
+      partitionInvestigation: { ...propertiesSpec.partitionInvestigation, originalModelSourceSha256: '0'.repeat(64) },
+    }),
+    { message: 'PARTITION_BINDING_MISMATCH' },
+    `${tag}: spec originalModelSourceSha256 mismatch refused (evm.mjs:67, M3)`,
+  );
+  assert.throws(
+    () => partitionBinding(PARTITION_TARGETS[0].id, firstPartSrc, originalModel, {
+      ...propertiesSpec,
+      partitionInvestigation: { ...propertiesSpec.partitionInvestigation, targets: propertiesSpec.partitionInvestigation.targets.slice(0, 2) },
+    }),
+    { message: 'PARTITION_BINDING_MISMATCH' },
+    `${tag}: spec partitionInvestigation.targets drift refused (evm.mjs:67, M3)`,
+  );
   assert.throws(() => partitionBinding('UNKNOWN-TARGET', originalModel, originalModel, propertiesSpec), { message: 'PARTITION_BINDING_MISMATCH' }, `${tag}: unknown partition id refused`);
 
-  // 7. literalImports across seeded valid/adversarial Solidity import forms + 1 MiB UTF-8 byte cap!
+  // 7. literalImports across seeded valid/adversarial Solidity import forms + 1 MiB UTF-8 byte cap (ASCII & multibyte, M3)!
   for (let i = 0; i < 25; i++) {
     const expectedPaths = [];
     const chunks = [];
@@ -684,12 +824,13 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
       else if (form === 2) chunks.push(`import * as Ns_${j} from ${q}${p}${q} ;`);
       else chunks.push(`import\n{\n  X_${j}\n}\nfrom\t${q}${p}${q};`);
     }
-    // Mix in non-imports and invalid forms that MUST be ignored!
     chunks.splice(1, 0, 'IMPORT "./UPPER.sol";', 'import"./nospace.sol";', 'import "";', 'import orphan');
     assert.deepEqual(literalImports(chunks.join('\n')), expectedPaths, `${tag} i=${i}: literalImports extracts exact ordered literal paths`);
   }
   assert.deepEqual(literalImports('import "./a;b.sol"; import {X} from "./c.sol";'), ['./a;b.sol', './c.sol'], `${tag}: quoted semicolon preserved inside literal import`);
-  assert.throws(() => literalImports('a'.repeat(1048577)), { message: 'SOURCE_LIMIT' }, `${tag}: literalImports refuses >1 MiB source`);
+  assert.deepEqual(literalImports('é'.repeat(524288)), [], `${tag}: exact 1 MiB multibyte UTF-8 source (524288 chars) accepted (M3)`);
+  assert.throws(() => literalImports('é'.repeat(524289)), { message: 'SOURCE_LIMIT' }, `${tag}: >1 MiB multibyte UTF-8 source (524289 chars) refused by byte length (evm.mjs:96, M3)`);
+  assert.throws(() => literalImports('a'.repeat(1048577)), { message: 'SOURCE_LIMIT' }, `${tag}: literalImports refuses >1 MiB ASCII source`);
   assert.throws(() => literalImports(null), { message: 'SOURCE_LIMIT' }, `${tag}: literalImports refuses non-string`);
 
   // 8. guardOutcome & applyGuardControls truth table!
@@ -718,7 +859,7 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
     assert.equal(downgraded.every(p => typeof p.qualification === 'string' && p.qualification.length > 0), true, `${tag}: downgraded guard results include qualification`);
   }
 
-  // 9. nativeWitness: 20 seeded valid conservation witnesses + every single refusal branch!
+  // 9. nativeWitness: 20 seeded valid conservation witnesses + every single refusal branch (incl. M3 status & pendingAfterTerminal checks)!
   const suiteKey = `formal/CanonicalRefinement.t.sol:${propertiesSpec.nativeContract}`;
   const goodTestKey = `${propertiesSpec.nativeRefinement.test}()`;
   const badTestKey = `${propertiesSpec.strictModelCounterexample.test}()`;
@@ -774,6 +915,24 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   assert.throws(
     () => {
       const bad = makeWitnessPacket(100n, 25n);
+      bad[suiteKey].test_results[goodTestKey].status = 'Failure';
+      return nativeWitness(bad, 1, propertiesSpec);
+    },
+    { message: 'NATIVE_WITNESS_MISMATCH' },
+    `${tag}: good test status Failure refused (evm.mjs:217, M3)`,
+  );
+  assert.throws(
+    () => {
+      const bad = makeWitnessPacket(100n, 25n);
+      bad[suiteKey].test_results[badTestKey].status = 'Success';
+      return nativeWitness(bad, 1, propertiesSpec);
+    },
+    { message: 'NATIVE_WITNESS_MISMATCH' },
+    `${tag}: strict counterexample test status Success refused (evm.mjs:217, M3)`,
+  );
+  assert.throws(
+    () => {
+      const bad = makeWitnessPacket(100n, 25n);
       bad[suiteKey].test_results[badTestKey].reason = `${propertiesSpec.strictModelCounterexample.expectedReason}: 0 != 99`;
       return nativeWitness(bad, 1, propertiesSpec);
     },
@@ -793,6 +952,7 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   for (const [label, overrides, code] of [
     ['active-nonzero', { activeAfterTerminal: '1' }, 'NATIVE_REFINEMENT_FAILED'],
     ['paid-terminal-nonzero', { paidAfterTerminal: '1' }, 'NATIVE_REFINEMENT_FAILED'],
+    ['pending-terminal-mismatch', { pendingAfterTerminal: '99' }, 'NATIVE_REFINEMENT_FAILED'],
     ['custody-leak', { custodyAfterTerminal: '124' }, 'NATIVE_REFINEMENT_FAILED'],
     ['withdraw-short', { paidAfterWithdrawal: '99' }, 'NATIVE_REFINEMENT_FAILED'],
     ['pending-leftover', { pendingAfterWithdrawal: '1' }, 'NATIVE_REFINEMENT_FAILED'],
@@ -805,7 +965,7 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
     assert.throws(() => nativeWitness(makeWitnessPacket(100n, 25n, overrides), 1, propertiesSpec), { message: code }, `${tag} witness=${label}: refused with ${code}`);
   }
 
-  // 10. resolveTools & evidenceDirectory checkout confinement (including in-checkout symlink escape!).
+  // 10. resolveTools (incl. FORMAL_FOUNDRY_ROOT & FOUNDRY_SOLC overrides, M3) & evidenceDirectory checkout confinement!
   assert.equal(Z3_PIN.version, '4.12.2.0', `${tag}: Z3_PIN version derived from wheel name`);
   for (const badEnv of [{}, { FORMAL_Z3_ROOT: '  ', FORMAL_Z3_ARTIFACT: '/a' }, { FORMAL_Z3_ROOT: '/z', FORMAL_Z3_ARTIFACT: '' }]) {
     assert.throws(() => resolveTools(badEnv), { message: 'TOOL_ROOT_REQUIRED' }, `${tag}: resolveTools fails closed without Z3 root/artifact`);
@@ -814,6 +974,20 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
   assert.equal(resolvedDefault.z3, '/opt/z3/bin/z3', `${tag}: resolveTools resolves z3 binary path`);
   assert.equal(resolvedDefault.forge, 'forge', `${tag}: resolveTools defaults forge without FORMAL_FOUNDRY_ROOT`);
   assert.equal(resolvedDefault.solc, '/tmp/home-a/.svm/0.8.30/solc-0.8.30', `${tag}: resolveTools defaults solc path under HOME/.svm`);
+  await withTempDir('pbt-formal-tools-', async toolDir => {
+    const resolvedOverride = resolveTools({
+      FORMAL_Z3_ROOT: '/opt/z3',
+      FORMAL_Z3_ARTIFACT: '/opt/z3.whl',
+      FORMAL_FOUNDRY_ROOT: toolDir,
+      FOUNDRY_SOLC: '/opt/custom-solc',
+      PATH: '/usr/bin',
+      HOME: '/tmp/home-a',
+    });
+    assert.equal(resolvedOverride.forge, join(toolDir, 'forge'), `${tag}: FORMAL_FOUNDRY_ROOT overrides forge path (evm.mjs:29-31, M3)`);
+    assert.equal(resolvedOverride.solc, '/opt/custom-solc', `${tag}: FOUNDRY_SOLC overrides solc path (evm.mjs:30, M3)`);
+    assert.equal(resolvedOverride.env.FOUNDRY_SOLC, '/opt/custom-solc', `${tag}: env.FOUNDRY_SOLC propagates override (M3)`);
+    assert.equal(resolvedOverride.env.PATH, `${toolDir}:/usr/bin`, `${tag}: env.PATH prepends FORMAL_FOUNDRY_ROOT (M3)`);
+  });
 
   assert.equal(evidenceDirectory(undefined, '.formal-evidence'), resolve(ROOT, '.formal-evidence'), `${tag}: evidenceDirectory resolves default fallback inside checkout`);
   for (const outside of [ROOT, `${ROOT}-sibling/out`, join(ROOT, '.git'), join(ROOT, '.git', 'sub'), join(ROOT, '..', 'outside'), '/tmp/pbt-formal-out']) {
@@ -838,6 +1012,204 @@ test('PBT: formal EVM canonical JSON, Keccak queryIdentity, solverAnswer, UTF-8 
       }
     }
   });
+
+  // 11. H5: Full coverage of guardPredicates, verifyTools, recheckTools, bridge, and processBounded!
+  // 11a. guardPredicates against real contracts/evm/src/BasicEscrow.sol!
+  {
+    const escrowSrc = await readFile(resolve(ROOT, 'contracts/evm/src/BasicEscrow.sol'), 'utf8');
+    const srcSpan = (needle, from = 0) => {
+      const at = escrowSrc.indexOf(needle, from);
+      assert.equal(at >= 0, true, `${tag}: found ${needle} in BasicEscrow.sol`);
+      return `${Buffer.byteLength(escrowSrc.slice(0, at))}:${Buffer.byteLength(needle)}:0`;
+    };
+    const memberNode = (expr, from) => {
+      const [idName, memberName] = expr.split('.');
+      return { nodeType: 'MemberAccess', expression: { nodeType: 'Identifier', name: idName }, memberName, src: srcSpan(expr, from) };
+    };
+    const buildValidAst = () => {
+      const nodes = [{ nodeType: 'EnumDefinition', name: 'State', members: ['None', 'Funded', 'Released', 'Refunded'].map(name => ({ name })) }];
+      const revertMap = {
+        'escrow.state != State.Funded': 'InvalidState(tradeId, escrow.state)',
+        'msg.sender != escrow.seller': 'Unauthorized(msg.sender)',
+        'block.timestamp >= escrow.deadline': 'DeadlinePassed(escrow.deadline)',
+        'block.timestamp < escrow.deadline': 'DeadlineNotReached(escrow.deadline)',
+      };
+      for (const fnName of ['release', 'refund']) {
+        const from = escrowSrc.indexOf(`function ${fnName}(`);
+        const conds = fnName === 'release'
+          ? ['escrow.state != State.Funded', 'msg.sender != escrow.seller', 'block.timestamp >= escrow.deadline']
+          : ['escrow.state != State.Funded', 'block.timestamp < escrow.deadline'];
+        const stmts = [{ nodeType: 'VariableDeclarationStatement', src: srcSpan('Escrow storage escrow = _escrows[tradeId]', from) }];
+        for (const c of conds) {
+          const [lhs, op, rhs] = c.split(' ');
+          stmts.push({
+            nodeType: 'IfStatement',
+            src: srcSpan(`if (${c}) revert ${revertMap[c]}`, from),
+            trueBody: { nodeType: 'RevertStatement' },
+            condition: {
+              nodeType: 'BinaryOperation',
+              operator: op,
+              leftExpression: memberNode(lhs, from),
+              rightExpression: memberNode(rhs, from),
+              src: srcSpan(c, from),
+            },
+          });
+        }
+        stmts.push(
+          { nodeType: 'ExpressionStatement', expression: { nodeType: 'Assignment' }, src: srcSpan(`escrow.state = State.${fnName === 'release' ? 'Released' : 'Refunded'}`, from) },
+          {}, {}, {},
+        );
+        nodes.push({ nodeType: 'FunctionDefinition', name: fnName, body: { statements: stmts } });
+      }
+      return { nodes: [{ nodeType: 'ContractDefinition', name: 'BasicEscrow', nodes }] };
+    };
+    const validAst = buildValidAst();
+    const gp = guardPredicates(validAst, escrowSrc);
+    assert.equal(gp.bindings.length, 5, `${tag}: guardPredicates extracts exact 5 revert guard bindings (H5)`);
+    assert.equal(gp.predicates.release, '(and (not (distinct state 1)) (not (distinct caller seller)) (not (>= time deadline)))', `${tag}: exact SMT release predicate (H5)`);
+    assert.equal(gp.predicates.refund, '(and (not (distinct state 1)) (not (< time deadline)))', `${tag}: exact SMT refund predicate (H5)`);
+    assert.equal(gp.sourceSha256, sha256Hex(escrowSrc), `${tag}: guardPredicates binds exact sourceSha256 (H5)`);
+
+    for (const [label, mutate, errCode] of [
+      ['missing-contract', a => { a.nodes[0].name = 'Other'; }, 'GUARD_AST_INVALID'],
+      ['enum-reordered', a => { a.nodes[0].nodes[0].members.reverse(); }, 'GUARD_ENUM_CHANGED'],
+      ['duplicate-fn', a => { a.nodes[0].nodes.push(structuredClone(a.nodes[0].nodes[1])); }, 'GUARD_FUNCTION_CHANGED'],
+      ['inserted-side-effect', a => { a.nodes[0].nodes[1].body.statements.splice(1, 0, { nodeType: 'ExpressionStatement' }); }, 'GUARD_PREFIX_CHANGED'],
+      ['false-body-added', a => { a.nodes[0].nodes[1].body.statements[1].falseBody = { nodeType: 'Block' }; }, 'GUARD_PREFIX_CHANGED'],
+      ['non-revert-body', a => { a.nodes[0].nodes[1].body.statements[1].trueBody.nodeType = 'Block'; }, 'GUARD_PREFIX_CHANGED'],
+      ['mutated-operator', a => { a.nodes[0].nodes[1].body.statements[1].condition.operator = '=='; }, 'GUARD_AST_UNSUPPORTED'],
+      ['unknown-atom', a => { a.nodes[0].nodes[1].body.statements[1].condition.leftExpression.nodeType = 'FunctionCall'; }, 'GUARD_AST_UNSUPPORTED'],
+      ['wrong-state-assign', a => { a.nodes[0].nodes[1].body.statements[4].expression.nodeType = 'FunctionCall'; }, 'GUARD_PREFIX_CHANGED'],
+    ]) {
+      const badAst = structuredClone(validAst);
+      mutate(badAst);
+      assert.throws(() => guardPredicates(badAst, escrowSrc), { message: errCode }, `${tag} gp=${label}: guardPredicates refuses with ${errCode} (H5)`);
+    }
+    const tamperedSrc = spliceOnce(escrowSrc, 'msg.sender != escrow.seller', 'msg.sender == escrow.seller');
+    assert.throws(() => guardPredicates(validAst, tamperedSrc), { message: 'GUARD_PREFIX_CHANGED' }, `${tag}: guardPredicates rejects source text drift (H5)`);
+  }
+
+  // 11b. processBounded (clean exit, stdout/stderr isolation, timeout, output overflow, spawn failure — H5)!
+  {
+    const clean = await processBounded(process.execPath, ['-e', 'process.stdout.write("OUT");process.stderr.write("ERR");'], { timeoutMs: 5000, maxOutput: 4096 });
+    assert.equal(clean.code, 0, `${tag}: processBounded clean exit code 0 (H5)`);
+    assert.equal(clean.stdout, 'OUT', `${tag}: processBounded captures stdout (H5)`);
+    assert.equal(clean.stderr, 'ERR', `${tag}: processBounded captures stderr (H5)`);
+    assert.equal(clean.timedOut, false, `${tag}: processBounded clean timedOut=false (H5)`);
+    assert.equal(clean.limited, false, `${tag}: processBounded clean limited=false (H5)`);
+
+    const overflow = await processBounded(process.execPath, ['-e', 'process.stdout.write("x".repeat(4096));'], { timeoutMs: 5000, maxOutput: 256 });
+    assert.equal(overflow.limited, true, `${tag}: processBounded enforces maxOutput bound (H5)`);
+
+    const timed = await processBounded(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { timeoutMs: 120, maxOutput: 4096, graceMs: 100 });
+    assert.equal(timed.timedOut, true, `${tag}: processBounded enforces timeoutMs and kills process group (H5)`);
+
+    const badSpawn = await processBounded('/nonexistent-pbt-formal-binary-999999', [], { timeoutMs: 2000 });
+    assert.equal(badSpawn.error, 'SPAWN_FAILED', `${tag}: processBounded reports SPAWN_FAILED for missing executable (H5)`);
+    assert.equal(badSpawn.code, null, `${tag}: SPAWN_FAILED has code=null (H5)`);
+  }
+
+  // 11c. verifyTools & recheckTools SHA-256 supply-chain pinning, version/license checks, and post-run drift (H5)!
+  await withTempDir('pbt-formal-pin-', async dir => {
+    const z3Root = join(dir, 'z3root');
+    const pin = { ...Z3_PIN };
+    await mkdir(join(z3Root, 'bin'), { recursive: true });
+    await mkdir(join(z3Root, 'z3/lib'), { recursive: true });
+    await mkdir(join(z3Root, 'z3_solver-4.12.2.0.dist-info'), { recursive: true });
+    const artifact = join(dir, 'z3.whl');
+    const library = join(z3Root, pin.libraryPath);
+    const metadata = join(z3Root, pin.metadataPath);
+    const solc = join(dir, 'solc');
+    const z3Bin = join(z3Root, 'bin', 'z3');
+    await writeFile(artifact, 'pinned-wheel');
+    await writeFile(library, 'pinned-lib');
+    await writeFile(metadata, `Name: z3-solver\nLicense: ${pin.license}\n`);
+    await writeFile(solc, 'pinned-solc');
+    await writeFile(z3Bin, `#!${process.execPath}\nconsole.log(${JSON.stringify(pin.reportedVersion)});\n`);
+    await chmod(z3Bin, 0o755);
+
+    const hashPath = async p => sha256Hex(await readFile(p));
+    Object.assign(pin, {
+      artifactSha256: await hashPath(artifact),
+      binarySha256: await hashPath(z3Bin),
+      librarySha256: await hashPath(library),
+      metadataSha256: await hashPath(metadata),
+    });
+    const tools = { artifact, z3: z3Bin, z3Root, solc };
+    const solcSha256 = await hashPath(solc);
+
+    const before = await verifyTools(tools, pin);
+    assert.equal(before.reportedVersion, pin.reportedVersion, `${tag}: verifyTools accepts exact pinned files/version/license (H5)`);
+    const after = await recheckTools(tools, before, { pin, solcSha256 });
+    assert.equal(after.solcSha256, solcSha256, `${tag}: recheckTools confirms unchanged Z3 & solc digests (H5)`);
+
+    for (const hashField of ['artifactSha256', 'binarySha256', 'librarySha256', 'metadataSha256']) {
+      await assert.rejects(() => verifyTools(tools, { ...pin, [hashField]: '0'.repeat(64) }), { message: 'TOOL_ARTIFACT_DRIFT' }, `${tag} field=${hashField}: verifyTools rejects hash drift (H5)`);
+    }
+    await assert.rejects(() => verifyTools({ ...tools, artifact: join(dir, 'missing.whl') }, pin), { message: 'TOOL_ARTIFACT_MISSING' }, `${tag}: verifyTools rejects missing artifact (H5)`);
+    await assert.rejects(() => verifyTools(tools, { ...pin, reportedVersion: 'Z3 version 9.9.9' }), { message: 'TOOL_VERSION_MISMATCH' }, `${tag}: verifyTools rejects version mismatch (H5)`);
+    await assert.rejects(() => verifyTools(tools, { ...pin, license: 'GPL-3.0' }), { message: 'TOOL_LICENSE_MISMATCH' }, `${tag}: verifyTools rejects license mismatch (H5)`);
+
+    // Post-run drift even if caller supplies updated pin!
+    await writeFile(library, 'drifted-lib');
+    const shiftedPin = { ...pin, librarySha256: await hashPath(library) };
+    await assert.rejects(() => recheckTools(tools, before, { pin: shiftedPin, solcSha256 }), { message: 'TOOL_ARTIFACT_DRIFT' }, `${tag}: recheckTools detects mid-run library drift against before.hashes (H5)`);
+    await writeFile(library, 'pinned-lib');
+    await writeFile(solc, 'drifted-solc');
+    await assert.rejects(() => recheckTools(tools, before, { pin, solcSha256 }), { message: 'TOOL_ARTIFACT_DRIFT' }, `${tag}: recheckTools detects solc drift (H5)`);
+    await rm(solc);
+    await assert.rejects(() => recheckTools(tools, before, { pin, solcSha256 }), { message: 'TOOL_ARTIFACT_MISSING' }, `${tag}: recheckTools detects missing solc (H5)`);
+  });
+
+  // 11d. bridge() compiler/solver loop: clean completion, SOLVER_UNKNOWN, COMPILER_STDERR/FAILURE/OUTPUT_INVALID/ERROR, QUERY_KEY_MISMATCH, QUERY_REPEATED, ROUND_LIMIT, QUERY_LIMIT, TOTAL_DEADLINE (H5)!
+  await withTempDir('pbt-formal-bridge-', async dir => {
+    const mkStub = async (subDir, name, plan, body) => {
+      const p = join(subDir, name);
+      await writeFile(p, `#!${process.execPath}\nconst plan=${JSON.stringify(plan)};\n${body}\n`);
+      await chmod(p, 0o755);
+      return p;
+    };
+    const stubSolcBody = `let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{const res=JSON.parse(raw).auxiliaryInput?.smtlib2responses??{};const s=plan.rounds[Math.min(Object.keys(res).length,plan.rounds.length-1)];if(s.raw!==undefined)process.stdout.write(s.raw);else process.stdout.write(JSON.stringify({errors:s.errors??[],...(s.queries?{auxiliaryInputRequested:{smtlib2queries:s.queries}}:{})}));if(s.stderr)process.stderr.write(s.stderr);process.exitCode=s.exit??0;});`;
+    const stubZ3Body = `let raw='';process.stdin.on('data',c=>raw+=c).on('end',()=>{process.stdout.write(plan.stdout??'');if(plan.stderr)process.stderr.write(plan.stderr);process.exitCode=plan.exit??0;});`;
+
+    const q0 = '(set-logic HORN)\n(check-sat)\n';
+    const k0 = queryIdentity(q0);
+    const q1 = '(set-logic HORN)\n; second\n(check-sat)\n';
+    const k1 = queryIdentity(q1);
+    const baseInput = { language: 'Solidity', sources: { 'T.sol': { content: 'contract T {}' } }, settings: {} };
+
+    const scenarios = [
+      { label: 'clean-2round', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'sat\n' }, expectStop: null, expectQueries: 1 },
+      { label: 'solver-unknown', rounds: [{ queries: { [k0]: q0 } }, {}], z3: { stdout: 'unknown\n' }, expectStop: 'SOLVER_UNKNOWN', expectQueries: 1 },
+      { label: 'compiler-stderr', rounds: [{ stderr: 'unexpected stderr\n' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_STDERR', expectQueries: 0 },
+      { label: 'compiler-failure', rounds: [{ exit: 2 }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_FAILURE', expectQueries: 0 },
+      { label: 'compiler-bad-json', rounds: [{ raw: '{broken' }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_OUTPUT_INVALID', expectQueries: 0 },
+      { label: 'compiler-error-diag', rounds: [{ errors: [{ severity: 'error', message: 'SyntaxError' }] }], z3: { stdout: 'sat\n' }, expectStop: 'COMPILER_ERROR', expectQueries: 0 },
+      { label: 'query-key-mismatch', rounds: [{ queries: { [k1]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_KEY_MISMATCH', expectQueries: 0 },
+      { label: 'query-repeated', rounds: [{ queries: { [k0]: q0 } }, { queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, expectStop: 'QUERY_REPEATED', expectQueries: 1 },
+      { label: 'round-limit', rounds: [{}], z3: { stdout: 'sat\n' }, budget: { queries: 0, bytes: 0, rounds: FORMAL_LIMITS.rounds }, expectStop: 'ROUND_LIMIT', expectQueries: 0 },
+      { label: 'query-limit', rounds: [{ queries: { [k0]: q0 } }], z3: { stdout: 'sat\n' }, budget: { queries: FORMAL_LIMITS.queries, bytes: 0, rounds: 0 }, expectStop: 'QUERY_LIMIT', expectQueries: 0 },
+      { label: 'total-deadline', rounds: [{}], z3: { stdout: 'sat\n' }, expired: true, expectStop: 'TOTAL_DEADLINE', expectQueries: 0 },
+    ];
+    for (const sc of scenarios) {
+      const work = join(dir, sc.label);
+      await mkdir(work);
+      const tools = {
+        solc: await mkStub(work, 'solc', { rounds: sc.rounds }, stubSolcBody),
+        z3: await mkStub(work, 'z3', sc.z3, stubZ3Body),
+      };
+      const out = await bridge(baseInput, {
+        outputDirectory: work,
+        deadline: sc.expired ? 0 : Number.MAX_SAFE_INTEGER,
+        sourceLabel: 'pbt',
+        tools,
+        ...(sc.budget ? { budget: sc.budget } : {}),
+      });
+      assert.equal(out.stopReason, sc.expectStop, `${tag} bridge=${sc.label}: stopReason matches (H5)`);
+      assert.equal(out.incomplete, sc.expectStop !== null, `${tag} bridge=${sc.label}: incomplete flag matches stopReason (H5)`);
+      assert.equal(out.queries.length, sc.expectQueries, `${tag} bridge=${sc.label}: query count matches (H5)`);
+    }
+  });
 });
 
 // ============================================================================
@@ -848,10 +1220,13 @@ test('PBT: design-tokens flattenTokens, renderTokensCss source-order/metadata/dr
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=design-tokens`;
 
-  // 1. Committed tokens.json -> tokens.css exact zero-drift invariant.
+  // 1. Committed tokens.json -> tokens.css exact zero-drift invariant + read-only CLI --check (L1).
   const committedJson = JSON.parse(await readFile(TOKENS_JSON, 'utf8'));
   const committedCss = await readFile(TOKENS_CSS, 'utf8');
   assert.equal(renderTokensCss(committedJson), committedCss, `${tag}: committed tokens.css has zero drift from tokens.json`);
+  const cliCheck = spawnSync(process.execPath, [resolve(ROOT, 'apps/web/scripts/design-tokens.mjs'), '--check'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
+  assert.equal(cliCheck.status, 0, `${tag}: design-tokens.mjs --check exits 0 (L1)`);
+  assert.equal(cliCheck.stdout.includes('tokens.css matches tokens.json'), true, `${tag}: design-tokens.mjs --check confirms match (L1)`);
 
   // 2. Seeded valid nested token trees preserve exact source order, skip $-metadata at every depth, and emit exact CSS custom properties!
   const safeValues = ['#182d37', '1rem', '0.25rem', '44px', '120ms', 'cubic-bezier(0.2, 0, 0, 1)', 'rgba(24, 45, 55, 0.08)', '"Segoe UI", sans-serif', '100%'];
@@ -893,11 +1268,12 @@ test('PBT: design-tokens flattenTokens, renderTokensCss source-order/metadata/dr
     assert.equal(css.endsWith('\n'), true, `${tag} i=${i}: trailing newline preserved`);
   }
 
-  // 3. Adversarial refusal across all 3 error classes: TOKEN_NAME_INVALID, TOKEN_VALUE_INVALID, TOKEN_NODE_INVALID!
+  // 3. Adversarial refusal across all 3 error classes (incl. empty $value & nested dot-path reporting, L1)!
   for (const badKey of ['Upper', 'under_score', 'has space', 'semi;colon', 'dot.name', 'a/b', '']) {
     assert.throws(() => flattenTokens({ [badKey]: { $value: '1px' } }), /TOKEN_NAME_INVALID/, `${tag} key=${JSON.stringify(badKey)}: unsafe token key refused`);
   }
   for (const [label, badVal] of [
+    ['empty', ''],
     ['number', 42],
     ['null', null],
     ['array', ['1px']],
@@ -911,11 +1287,14 @@ test('PBT: design-tokens flattenTokens, renderTokensCss source-order/metadata/dr
     ['angle', '<script>'],
     ['newline', '1px\ncolor:red'],
   ]) {
-    assert.throws(() => renderTokensCss({ safe: { $value: badVal } }), /TOKEN_VALUE_INVALID/, `${tag} val=${label}: CSS-smuggling or non-string value refused`);
+    assert.throws(() => renderTokensCss({ safe: { $value: badVal } }), /TOKEN_VALUE_INVALID/, `${tag} val=${label}: CSS-smuggling, empty, or non-string value refused (L1)`);
   }
   for (const [label, badNode] of [['number-leaf', 3], ['string-leaf', '#ffffff'], ['null-leaf', null], ['bool-leaf', false]]) {
     assert.throws(() => flattenTokens({ safe: badNode }), /TOKEN_NODE_INVALID/, `${tag} node=${label}: non-object/missing-$value node refused`);
   }
+  assert.throws(() => flattenTokens({ color: { BadKey: { $value: '#fff' } } }), { message: 'TOKEN_NAME_INVALID: color.BadKey' }, `${tag}: nested invalid key includes full dot path (L1)`);
+  assert.throws(() => flattenTokens({ color: { bg: { $value: '' } } }), { message: 'TOKEN_VALUE_INVALID: color.bg' }, `${tag}: nested invalid value includes full dot path (L1)`);
+  assert.throws(() => flattenTokens({ color: { bad: 9 } }), { message: 'TOKEN_NODE_INVALID: color.bad' }, `${tag}: nested invalid node includes full dot path (L1)`);
 });
 
 // ============================================================================
@@ -951,12 +1330,19 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
     assert.throws(() => validateParams(bad), RangeError, `${tag} bad=${JSON.stringify(bad)}: invalid params rejected with RangeError`);
   }
 
-  // 2. Seeded determinism, period-8 family mapping, bounded privacy-safe descriptors, and realParser oracle!
+  // 2. Seeded determinism, cross-seed sensitivity (M5), period-8 family mapping, bounded privacy-safe descriptors, and realParser oracle!
   const sampleSeed = randInt(rng, 1000, 999999);
+  const otherSeed = sampleSeed + 1;
+  let actualInstructionDiffered = false;
   for (let idx = 0; idx < 64; idx++) {
     const c1 = generateCase(sampleSeed, idx);
     const c2 = generateCase(sampleSeed, idx);
+    const cOther = generateCase(otherSeed, idx);
     assert.deepEqual(c1.descriptor, c2.descriptor, `${tag} idx=${idx}: generateCase descriptor deterministic`);
+    assert.notEqual(c1.descriptor.digest, cOther.descriptor.digest, `${tag} idx=${idx}: different seeds produce distinct descriptor digests (M5)`);
+    if (idx % 8 === 0 && c1.input.privateAgreement.paymentInstructions !== cOther.input.privateAgreement.paymentInstructions) {
+      actualInstructionDiffered = true;
+    }
     assert.equal(c1.descriptor.family, FAMILIES[idx % 8], `${tag} idx=${idx}: period-8 family assignment`);
     const descJson = JSON.stringify(c1.descriptor);
     assert.equal(Buffer.byteLength(descJson) <= 4096, true, `${tag} idx=${idx}: descriptor <= 4096 bytes`);
@@ -964,32 +1350,98 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
     const res = evaluateCase(c1, realParser);
     assert.equal(res.status, 'pass', `${tag} idx=${idx} mut=${c1.descriptor.mutation}: realParser satisfies oracle`);
   }
+  assert.equal(actualInstructionDiffered, true, `${tag}: distinct seeds vary actual generated paymentInstructions payload, not just metadata (M5)`);
 
-  // 3. Broken parser oracle discrimination + intrinsic restoration on normal & throwing parsers!
+  // 3. Complete broken-parser oracle discrimination (H6) + intrinsic restoration on normal & throwing parsers!
   const origEncode = TextEncoder.prototype.encode;
   const origBigInt = globalThis.BigInt;
   const origSet = Uint8Array.prototype.set;
 
-  const acceptCase = Array.from({ length: 32 }, (_, i) => generateCase(sampleSeed, i)).find(c => c.expected.accepted);
-  const rejectCase = Array.from({ length: 32 }, (_, i) => generateCase(sampleSeed, i)).find(c => !c.expected.accepted);
-  const resourceCase = Array.from({ length: 64 }, (_, i) => generateCase(sampleSeed, i)).find(c => c.descriptor.family === 'resource');
-  assert.ok(acceptCase && rejectCase && resourceCase, `${tag}: found accept, reject, and resource cases`);
+  const findCase = pred => {
+    for (let s = 0; s < 12; s++) {
+      for (let i = 0; i < 64; i++) {
+        const c = generateCase(sampleSeed + s, i);
+        if (pred(c)) return c;
+      }
+    }
+    return null;
+  };
+  const acceptCase = findCase(c => c.expected.accepted);
+  const rejectCase = findCase(c => !c.expected.accepted);
+  const accessorCase = findCase(c => c.descriptor.family === 'shape' && c.descriptor.mutation === 'accessor');
+  const text4097Case = findCase(c => c.descriptor.family === 'resource' && c.descriptor.mutation === 'text-4097');
+  const dec5000Case = findCase(c => c.descriptor.family === 'resource' && c.descriptor.mutation.startsWith('decimal5000-'));
+  assert.ok(acceptCase && rejectCase && accessorCase && text4097Case && dec5000Case, `${tag}: located all required oracle test cases (H6)`);
 
-  assert.equal(evaluateCase(acceptCase, () => Object.freeze({})).why, 'snapshot-shape', `${tag}: incomplete accepted snapshot caught as snapshot-shape`);
+  // H6: unexpected-refusal on accepted case (fuzz:321) + finally signature zeroization (fuzz:338)!
   assert.equal(
-    evaluateCase(acceptCase, input => ({ ...realParser(input) })).why,
+    evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), () => { throw new CoreSchemaError('INVALID_INPUT'); }).why,
+    'unexpected-refusal',
+    `${tag}: throwing on accepted case caught as unexpected-refusal (fuzz:321, H6)`,
+  );
+  let capturedSnap = null;
+  const passWithCapture = evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), input => {
+    capturedSnap = realParser(input);
+    return capturedSnap;
+  });
+  assert.equal(passWithCapture.status, 'pass', `${tag}: capture wrapper passes`);
+  assert.equal(capturedSnap.acceptances.every(a => a.signature.every(b => b === 0)), true, `${tag}: evaluateCase finally zeroizes returned snapshot signatures (fuzz:338, H6)`);
+
+  assert.equal(evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), () => Object.freeze({})).why, 'snapshot-shape', `${tag}: incomplete accepted snapshot caught as snapshot-shape`);
+  assert.equal(
+    evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), input => ({ ...realParser(input) })).why,
     'snapshot-not-frozen',
     `${tag}: unfrozen accepted snapshot caught as snapshot-not-frozen`,
   );
   assert.equal(
-    evaluateCase(acceptCase, input => {
+    evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), input => {
       const s = realParser(input);
       return Object.freeze({ ...s, acceptances: Object.freeze(input.acceptances.map(a => Object.freeze({ ...a }))) });
     }).why,
     'signature-aliased',
     `${tag}: aliased signature buffer caught`,
   );
+  // H6: signature-not-compact (fuzz:359): distinct ArrayBuffer of length 66 with byteOffset=1!
+  assert.equal(
+    evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), input => {
+      const s = realParser(input);
+      const wide = new ArrayBuffer(66);
+      const offsetSig = new Uint8Array(wide, 1, 65);
+      offsetSig.set(s.acceptances[0].signature);
+      return Object.freeze({
+        ...s,
+        acceptances: Object.freeze([Object.freeze({ ...s.acceptances[0], signature: offsetSig }), s.acceptances[1]]),
+      });
+    }).why,
+    'signature-not-compact',
+    `${tag}: non-compact offset signature view caught as signature-not-compact (fuzz:359, H6)`,
+  );
+  // H6: signature-not-isolated (fuzz:364-367): compact non-aliased copy dynamically reading source input byte!
+  assert.equal(
+    evaluateCase(generateCase(sampleSeed, acceptCase.descriptor.index), input => {
+      const s = realParser(input);
+      const leakyAcc0 = Object.freeze({
+        termsHash: s.acceptances[0].termsHash,
+        role: s.acceptances[0].role,
+        walletAccount: s.acceptances[0].walletAccount,
+        get signature() {
+          return Uint8Array.from(input.acceptances[0].signature);
+        },
+      });
+      return Object.freeze({ ...s, acceptances: Object.freeze([leakyAcc0, s.acceptances[1]]) });
+    }).why,
+    'signature-not-isolated',
+    `${tag}: source-coupled signature caught as signature-not-isolated (fuzz:364-367, H6)`,
+  );
+
   assert.equal(evaluateCase(rejectCase, () => Object.freeze({})).why, 'unexpected-accept', `${tag}: permissive parser caught as unexpected-accept`);
+  // H6: wrong-code (fuzz:330)!
+  const wrongCode = rejectCase.expected.code === 'INVALID_INPUT' ? 'LIMIT_EXCEEDED' : 'INVALID_INPUT';
+  assert.equal(
+    evaluateCase(rejectCase, () => { throw new CoreSchemaError(wrongCode); }).why,
+    'wrong-code',
+    `${tag}: CoreSchemaError with mismatched refusal code caught as wrong-code (fuzz:330, H6)`,
+  );
   assert.equal(
     evaluateCase(rejectCase, () => {
       const e = new Error('Invalid core data.');
@@ -1008,19 +1460,60 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
     'unsanitized-message',
     `${tag}: unsanitized CoreSchemaError message caught`,
   );
-  evaluateCase(resourceCase, () => { throw new Error('PARSER_CRASH'); });
+  // H6: getter-invoked (fuzz:331)!
+  assert.equal(
+    evaluateCase(accessorCase, input => {
+      for (const obj of [input, input.privateAgreement, input.domain, input.terms, input.acceptances[0]]) {
+        for (const key of Object.keys(obj)) void obj[key];
+      }
+      throw new CoreSchemaError('INVALID_INPUT');
+    }).why,
+    'getter-invoked',
+    `${tag}: invoking hostile accessor getter caught as getter-invoked (fuzz:331, H6)`,
+  );
+  // H6: oversized-text-encoded (fuzz:332) & overlength-decimal-bigint (fuzz:333)!
+  assert.equal(
+    evaluateCase(text4097Case, input => {
+      new TextEncoder().encode(input.privateAgreement.paymentInstructions);
+      return realParser(input);
+    }).why,
+    'oversized-text-encoded',
+    `${tag}: encoding 4097-char instruction text caught as oversized-text-encoded (fuzz:332, H6)`,
+  );
+  assert.equal(
+    evaluateCase(dec5000Case, input => {
+      const decs = [
+        input.privateAgreement.fiatMinorUnits,
+        input.domain.chainId,
+        input.terms.revision,
+        input.terms.amountBaseUnits,
+        input.terms.acceptBeforeSeconds,
+        input.terms.escrowExpirySeconds,
+      ];
+      for (const d of decs) {
+        if (typeof d === 'string' && d.length >= 5000) BigInt(d);
+      }
+      return realParser(input);
+    }).why,
+    'overlength-decimal-bigint',
+    `${tag}: parsing 5000-digit decimal via BigInt caught as overlength-decimal-bigint (fuzz:333, H6)`,
+  );
+
+  evaluateCase(text4097Case, () => { throw new Error('PARSER_CRASH'); });
   assert.equal(TextEncoder.prototype.encode, origEncode, `${tag}: TextEncoder.prototype.encode restored after throwing parser`);
   assert.equal(globalThis.BigInt, origBigInt, `${tag}: globalThis.BigInt restored after throwing parser`);
   assert.equal(Uint8Array.prototype.set, origSet, `${tag}: Uint8Array.prototype.set restored after throwing parser`);
 
-  // 4. runCampaign accounting, determinism, single-index replay, and bounded firstFailure early-stop!
+  // 4. runCampaign accounting, determinism, cross-seed corpusDigest (M5), single-index replay, and bounded firstFailure early-stop!
   const campA = runCampaign({ seed: sampleSeed, cases: 64 });
   const campB = runCampaign({ seed: sampleSeed, cases: 64 });
+  const campOther = runCampaign({ seed: otherSeed, cases: 64 });
   assert.equal(campA.status, 'pass', `${tag}: campaign passed`);
   assert.equal(campA.executedCases, 64, `${tag}: executedCases=64`);
   assert.equal(campA.passedCases, 64, `${tag}: passedCases=64`);
   assert.equal(campA.generatedValidVariations + campA.mutatedCases, 64, `${tag}: valid + mutated = executed`);
   assert.equal(campA.corpusDigest, campB.corpusDigest, `${tag}: corpusDigest deterministic across runs`);
+  assert.notEqual(campA.corpusDigest, campOther.corpusDigest, `${tag}: corpusDigest varies across distinct seeds (M5)`);
   assert.equal(Object.values(campA.perFamily).reduce((acc, f) => acc + f.executed, 0), 64, `${tag}: perFamily counts sum to total`);
   assert.equal(campA.replayNote, null, `${tag}: full campaign has replayNote=null`);
 
@@ -1036,9 +1529,10 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
   assert.equal(failingCamp.executedCases < 32, true, `${tag}: campaign stops early at firstFailure`);
   assert.equal(Buffer.byteLength(JSON.stringify(failingCamp.firstFailure)) <= 4096, true, `${tag}: firstFailure bounded <= 4096 bytes`);
 
-  // 5. CLI main() exit codes, mode 0o600 exclusive write, overwrite refusal, and path confinement!
+  // 5. CLI main() exit codes, mode 0o600 exclusive write, --case-index replay (M5), overwrite refusal, and path confinement!
   await withTempDir('pbt-fuzz-cli-', async dir => {
     const outPath = join(dir, 'metrics.json');
+    const replayOutPath = join(dir, 'replay.json');
     const origStderr = process.stderr.write;
     let capturedErr = '';
     process.stderr.write = chunk => { capturedErr += String(chunk); return true; };
@@ -1048,6 +1542,11 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
       const written = JSON.parse(await readFile(outPath, 'utf8'));
       assert.equal(written.executedCases, 16, `${tag}: written metrics reflect cases=16`);
       assert.equal(fuzzMain(['--seed', String(sampleSeed), '--cases', '16', '--output', outPath]), 2, `${tag}: overwriting existing output exits 2`);
+
+      assert.equal(fuzzMain(['--seed', String(sampleSeed), '--cases', '16', '--case-index', '5', '--output', replayOutPath]), 0, `${tag}: fuzzMain --case-index exits 0 (M5)`);
+      const writtenReplay = JSON.parse(await readFile(replayOutPath, 'utf8'));
+      assert.equal(writtenReplay.executedCases, 1, `${tag}: CLI --case-index runs exactly 1 case (M5)`);
+      assert.equal(writtenReplay.replayCaseIndex, 5, `${tag}: CLI --case-index records replayCaseIndex=5 (M5)`);
 
       const linkToRepo = join(dir, 'repo-link');
       await symlink(ROOT, linkToRepo);
@@ -1074,12 +1573,12 @@ test('PBT: fuzz-evm-agreement-input parameter bounds, determinism, privacy, real
 // ============================================================================
 // TEST 5: scripts/lib/is-main.mjs
 // ============================================================================
-test('PBT: isMain direct entry, symlink canonicalization, import non-entry, query/hash rejection, eval/print flags, and malformed inputs', async () => {
+test('PBT: isMain direct entry, benign execArgv, special filename chars, symlink canonicalization, import non-entry, query/hash rejection, eval/print flags, and malformed inputs', async () => {
   const seed = 0x10350001;
   const tag = `seed=0x${seed.toString(16)} tag=lib-is-main`;
   const isMainUrl = pathToFileURL(resolve(ROOT, 'scripts/lib/is-main.mjs')).href;
 
-  // In-process negative checks: current test runner file vs another module URL, query/hash suffixes, bad URLs, empty argv[1]!
+  // In-process checks: imported module false, query/hash false, malformed/missing false, empty argv[1] false, and --print= in execArgv false (L3)!
   assert.equal(isMain(isMainUrl), false, `${tag}: imported library module is not main`);
   assert.equal(isMain(`${pathToFileURL(process.argv[1]).href}?preload=1`), false, `${tag}: query-suffixed URL cannot impersonate main`);
   assert.equal(isMain(`${pathToFileURL(process.argv[1]).href}#frag`), false, `${tag}: hash-suffixed URL cannot impersonate main`);
@@ -1094,25 +1593,47 @@ test('PBT: isMain direct entry, symlink canonicalization, import non-entry, quer
     process.argv[1] = origArgv1;
   }
 
-  // Subprocess verification across direct entry, symlink entry, importer, and -e/-p/-pe/--eval/--print modes!
+  // L3: --print= syntax in process.execArgv refused even when moduleUrl matches process.argv[1]!
+  const origExecArgv = [...process.execArgv];
+  try {
+    process.execArgv.length = 0;
+    process.execArgv.push('--print=1');
+    assert.equal(isMain(pathToFileURL(process.argv[1]).href), false, `${tag}: --print= in execArgv forces isMain=false (L3)`);
+  } finally {
+    process.execArgv.length = 0;
+    process.execArgv.push(...origExecArgv);
+  }
+
+  // Subprocess verification across direct entry, benign execArgv (--no-warnings, M2), literal ?/# filename (L3), symlink entry, importer, and -e/-p/-pe/--eval/--print modes!
   await withTempDir('pbt-ismain-', async dir => {
     const entryFile = join(dir, 'entry.mjs');
+    const specialFile = join(dir, 'entry?with#chars.mjs');
     const linkFile = join(dir, 'entry-link.mjs');
     const callerFile = join(dir, 'caller.mjs');
-    await writeFile(
-      entryFile,
+    const scriptBody =
       `import { isMain } from ${JSON.stringify(isMainUrl)};\n` +
       `export const direct = isMain(import.meta.url);\n` +
       `export const withQuery = isMain(import.meta.url + '?q=1');\n` +
       `export const withHash = isMain(import.meta.url + '#h');\n` +
-      `console.log(JSON.stringify({ direct, withQuery, withHash }));\n`,
-    );
+      `console.log(JSON.stringify({ direct, withQuery, withHash }));\n`;
+    await writeFile(entryFile, scriptBody);
+    await writeFile(specialFile, scriptBody);
     await symlink(entryFile, linkFile);
     await writeFile(callerFile, `import ${JSON.stringify(pathToFileURL(entryFile).href)};\n`);
 
     const directRun = spawnSync(process.execPath, [entryFile], { encoding: 'utf8', timeout: 15000 });
     assert.equal(directRun.status, 0, `${tag}: direct entry exited 0`);
     assert.deepEqual(JSON.parse(directRun.stdout), { direct: true, withQuery: false, withHash: false }, `${tag}: direct entry isMain=true, query/hash=false`);
+
+    // M2: Benign execArgv flag (--no-warnings) preserves isMain=true!
+    const benignFlagRun = spawnSync(process.execPath, ['--no-warnings', entryFile], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(benignFlagRun.status, 0, `${tag}: benign --no-warnings entry exited 0 (M2)`);
+    assert.deepEqual(JSON.parse(benignFlagRun.stdout), { direct: true, withQuery: false, withHash: false }, `${tag}: benign execArgv flag keeps isMain=true (is-main.mjs:9, M2)`);
+
+    // L3: Literal '?' and '#' in filename remain percent-encoded in pathname so isMain=true while appended ?/# remain false!
+    const specialRun = spawnSync(process.execPath, [specialFile], { encoding: 'utf8', timeout: 15000 });
+    assert.equal(specialRun.status, 0, `${tag}: special ?/# filename entry exited 0 (L3)`);
+    assert.deepEqual(JSON.parse(specialRun.stdout), { direct: true, withQuery: false, withHash: false }, `${tag}: literal ?/# filename reports isMain=true (is-main.mjs:14, L3)`);
 
     const symlinkRun = spawnSync(process.execPath, [linkFile], { encoding: 'utf8', timeout: 15000 });
     assert.equal(symlinkRun.status, 0, `${tag}: symlink entry exited 0`);
@@ -1148,13 +1669,7 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=lib-chromium-path`;
 
-  // 1. P2P_CHROMIUM always wins verbatim across 25 seeded paths.
-  for (let i = 0; i < 25; i++) {
-    const custom = `/custom/bin/chromium-${randHex(rng, 8)}`;
-    assert.equal(resolveChromiumPath({ P2P_CHROMIUM: custom }), custom, `${tag} i=${i}: P2P_CHROMIUM takes top precedence`);
-  }
-
-  // 2. Deterministic filesystem-mocked branch verification across ALL 5 resolution paths!
+  // Deterministic filesystem-mocked branch verification across ALL resolution paths!
   const mockFs = (existingPaths, dirEntries, throwingDirs = new Set()) => {
     const existsMock = t.mock.method(fs, 'existsSync', p => existingPaths.has(String(p)));
     const readdirMock = t.mock.method(fs, 'readdirSync', p => {
@@ -1171,7 +1686,7 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
     };
   };
 
-  // 2a. /usr/bin/chromium wins over /opt/pw-browsers when P2P_CHROMIUM is unset/empty!
+  // 1 & 2a. M1: P2P_CHROMIUM beats /usr/bin/chromium even when /usr/bin/chromium exists; unset/empty falls through to /usr/bin/chromium!
   {
     const restore = mockFs(
       new Set(['/usr/bin/chromium', '/opt/pw-browsers/chromium-9999/chrome-linux/chrome']),
@@ -1181,6 +1696,10 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
       ]),
     );
     try {
+      for (let i = 0; i < 25; i++) {
+        const custom = `/custom/bin/chromium-${randHex(rng, 8)}`;
+        assert.equal(resolveChromiumPath({ P2P_CHROMIUM: custom }), custom, `${tag} i=${i}: P2P_CHROMIUM overrides existing /usr/bin/chromium (chromium-path.mjs:11-12, M1)`);
+      }
       assert.equal(resolveChromiumPath({}), '/usr/bin/chromium', `${tag}: /usr/bin/chromium wins over bundled browsers`);
       assert.equal(resolveChromiumPath({ P2P_CHROMIUM: '' }), '/usr/bin/chromium', `${tag}: empty P2P_CHROMIUM falls through to /usr/bin/chromium`);
     } finally {
@@ -1189,7 +1708,7 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
   }
 
   // 2b. Numeric descending sort over /opt/pw-browsers/chromium-<N> (e.g., 1200 > 999, NOT lexicographic '999' > '1200'!),
-  // skipping non-matching directory names, unreadable higher build dirs, and builds missing chrome binary!
+  // AND M1 unshadowed chrome-linux prefix filter (other-dir/chrome exists before chrome-linux64/chrome in dirEntries and MUST be skipped)!
   for (let trial = 0; trial < 15; trial++) {
     const lowNum = randInt(rng, 200, 999);
     const highNum = randInt(rng, 1000, 2999);
@@ -1204,10 +1723,12 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
       'firefox-1400',
       'chromium-abc',
     ]);
+    const decoyOtherChrome = `/opt/pw-browsers/chromium-${highNum}/other-dir/chrome`;
     const expectedPath = `/opt/pw-browsers/chromium-${highNum}/chrome-linux64/chrome`;
     const restore = mockFs(
       new Set([
         `/opt/pw-browsers/chromium-${lowNum}/chrome-linux/chrome`,
+        decoyOtherChrome,
         expectedPath,
       ]),
       new Map([
@@ -1219,7 +1740,7 @@ test('PBT: resolveChromiumPath P2P_CHROMIUM precedence, /usr/bin/chromium fallba
       new Set([`/opt/pw-browsers/chromium-${unreadableHigh}`]),
     );
     try {
-      assert.equal(resolveChromiumPath({}), expectedPath, `${tag} trial=${trial}: picks highest valid numeric build ${highNum} over ${lowNum}, skipping unreadable ${unreadableHigh} and binaryless ${brokenHigh}`);
+      assert.equal(resolveChromiumPath({}), expectedPath, `${tag} trial=${trial}: picks highest valid numeric build ${highNum} chrome-linux64/chrome while skipping decoy other-dir/chrome, unreadable ${unreadableHigh}, and binaryless ${brokenHigh} (M1)`);
     } finally {
       restore();
     }
