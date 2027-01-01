@@ -389,6 +389,8 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
       const primaryBinding = makeTradeBinding(rng);
       const primaryChain = makeChainObservation(rng, primaryBinding);
       let nextHostReturn = { ok: true, value: 'intent-id-001' };
+      let hostProposeCalls = 0;
+      let lastHostPayload = null;
       const mutableView = {
         binding: { ...primaryBinding },
         chain: primaryChain,
@@ -415,7 +417,9 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
             walletGeneration: 0,
           };
         },
-        proposeIntent() {
+        proposeIntent(_b, payload) {
+          hostProposeCalls++;
+          lastHostPayload = payload;
           return nextHostReturn;
         },
       };
@@ -429,13 +433,15 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
       assert.equal(reg.resolve(manifests[initFailIdx].id, manifests[initFailIdx].protocolVersion), null, `seed=0x${seed.toString(16)} tag=ext-fail-excluded`);
       assertRefusal(reg.negotiate([manifests[initFailIdx]]), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-fail-neg-excluded`);
 
-      // Ready module without validator -> UNSUPPORTED_PROVIDER on proposeIntent
+      // Ready module without validator -> UNSUPPORTED_PROVIDER on proposeIntent (zero host calls)
       const noValFacade = reg.resolve(manifests[noValidatorIdx].id, manifests[noValidatorIdx].protocolVersion);
       assert.ok(noValFacade !== null, `seed=0x${seed.toString(16)} tag=ext-noval-resolve`);
       const noValInit = await noValFacade.initialize(hostContext, new AbortController().signal);
       assert.equal(noValInit.ok, true, `seed=0x${seed.toString(16)} tag=ext-noval-init`);
+      const hostCallsBeforeNoVal = hostProposeCalls;
       const noValRes = capturedContexts.get(manifests[noValidatorIdx].id).ctx.proposeIntent(primaryBinding, { ok: 1 });
       assertRefusal(noValRes, 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-noval-propose`);
+      assert.equal(hostProposeCalls, hostCallsBeforeNoVal, `seed=0x${seed.toString(16)} tag=ext-noval-zero-host-calls`);
       proposeUnsupportedNoValidatorHits++;
 
       // Primary ready module: randomized proposals + TradeView detachment + chain mismatch + exact snapshotProposal N vs N+1 limits
@@ -466,24 +472,43 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
       assert.equal(ctx.readTrade(makeTradeBinding(rng, { tradeId: 'dd'.repeat(32) })), null, `seed=0x${seed.toString(16)} tag=ext-read-chain-mismatch`);
       readTradeMismatchRefusedHits++;
 
-      // 20 randomized proposals (including null-prototype valid object & proposal detachment)
+      // 20 randomized proposals: verify frozen host payload, null prototype on object values, exact schemaHash, and caller-mutation detachment
       for (let p = 0; p < 20; p++) {
         const pTag = `seed=0x${seed.toString(16)} tag=ext-rand-prop-${p}`;
         const prop = p === 0 ? Object.assign(Object.create(null), { nullProto: true }) : makeRandomProposal(rng);
         nextHostReturn = { ok: true, value: `intent-${seed.toString(16)}-${p}` };
+        const callsBefore = hostProposeCalls;
+        lastHostPayload = null;
         const pRes = ctx.proposeIntent(primaryBinding, prop);
         assert.equal(pRes.ok, true, `${pTag}: randomized proposal succeeds`);
         assert.equal(pRes.value, `intent-${seed.toString(16)}-${p}`, `${pTag}: proposal returns core id`);
+        assert.equal(hostProposeCalls, callsBefore + 1, `${pTag}: host proposeIntent invoked once`);
+        assert.ok(lastHostPayload !== null, `${pTag}: host received payload`);
+        assertDeepFrozen(lastHostPayload, `${pTag}: host payload deep-frozen`);
+        assert.equal(lastHostPayload.schemaHash, manifests[0].schemaHashes[0], `${pTag}: host payload schemaHash matches`);
+        if (prop !== null && typeof prop === 'object' && !Array.isArray(prop)) {
+          assert.equal(Object.getPrototypeOf(lastHostPayload.value), null, `${pTag}: detached object payload has null prototype`);
+          prop.mutatedAfterCall = 'evil';
+          assert.equal(lastHostPayload.value.mutatedAfterCall, undefined, `${pTag}: host payload detached from caller mutation`);
+        } else if (Array.isArray(prop)) {
+          const origLen = prop.length;
+          prop.push('mutated-after-call');
+          assert.equal(lastHostPayload.value.length, origLen, `${pTag}: host array payload detached from caller mutation`);
+        }
         proposeOkHits++;
       }
 
-      // Undeclared schemaHash & sanitized validator/host errors
+      // Undeclared schemaHash & sanitized validator error (zero host calls) + host error sanitization
+      const callsBeforeUndec = hostProposeCalls;
       assertRefusal(ctx.proposeIntent(primaryBinding, { __forceUndeclaredSchema: true }), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-undeclared-schema`);
+      assert.equal(hostProposeCalls, callsBeforeUndec, `seed=0x${seed.toString(16)} tag=ext-undeclared-zero-host-calls`);
       proposeUndeclaredSchemaHits++;
 
+      const callsBeforeValErr = hostProposeCalls;
       const valErrRes = ctx.proposeIntent(primaryBinding, { __forceValidatorError: true });
       assertRefusal(valErrRes, 'UNAVAILABLE', `seed=0x${seed.toString(16)} tag=ext-validator-err`, false);
       assert.equal(JSON.stringify(valErrRes.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=ext-validator-err-sanitized`);
+      assert.equal(hostProposeCalls, callsBeforeValErr, `seed=0x${seed.toString(16)} tag=ext-validator-err-zero-host-calls`);
 
       nextHostReturn = { ok: false, error: new Error('SECRET_HOST_PROPOSE_FAIL') };
       const hostErrRes = ctx.proposeIntent(primaryBinding, { a: 1 });
@@ -503,18 +528,22 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
       proposeIntegrityHits++;
       nextHostReturn = { ok: true, value: 'intent-exact-ok' };
 
-      // Exact snapshotProposal N vs N+1 limits:
+      // Exact snapshotProposal N vs N+1 limits (and zero host calls on every refusal):
       // Depth: 16 nested arrays around leaf (leaf at depth 16) passes; 17 fails LIMIT_EXCEEDED
       let depth16 = 1;
       for (let d = 0; d < EXTENSION_LIMITS.proposalDepth; d++) depth16 = [depth16];
       assert.equal(ctx.proposeIntent(primaryBinding, depth16).ok, true, `seed=0x${seed.toString(16)} tag=ext-depth-16-pass`);
+      const callsBeforeDepth17 = hostProposeCalls;
       assertRefusal(ctx.proposeIntent(primaryBinding, [depth16]), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-depth-17-fail`);
+      assert.equal(hostProposeCalls, callsBeforeDepth17, `seed=0x${seed.toString(16)} tag=ext-depth-17-zero-host-calls`);
 
       // Bytes (ASCII): {"a":"..."} overhead = 8 -> 65528 passes (exact 65536 bytes), 65529 fails (65537 bytes, catching manifest.ts:90!)
       const asciiExact = { a: 'x'.repeat(EXTENSION_LIMITS.proposalBytes - 8) };
       assert.equal(utf8.encode(JSON.stringify(asciiExact)).byteLength, EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-len`);
       assert.equal(ctx.proposeIntent(primaryBinding, asciiExact).ok, true, `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-65536-pass`);
+      const callsBeforeAsciiOver = hostProposeCalls;
       assertRefusal(ctx.proposeIntent(primaryBinding, { a: 'x'.repeat(EXTENSION_LIMITS.proposalBytes - 7) }), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-65537-fail`);
+      assert.equal(hostProposeCalls, callsBeforeAsciiOver, `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-zero-host-calls`);
 
       // Bytes (Multi-byte UTF-8 '€' = 1 UTF-16 unit, 3 UTF-8 bytes -> bypasses units check and catches manifest.ts:90!)
       const euroPass = { a: '€'.repeat(21_842) };
@@ -522,16 +551,24 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
       assert.ok(utf8.encode(JSON.stringify(euroPass)).byteLength <= EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-pass-len`);
       assert.ok(utf8.encode(JSON.stringify(euroFail)).byteLength > EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-fail-len`);
       assert.equal(ctx.proposeIntent(primaryBinding, euroPass).ok, true, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-pass`);
+      const callsBeforeEuroFail = hostProposeCalls;
       assertRefusal(ctx.proposeIntent(primaryBinding, euroFail), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-fail`);
+      assert.equal(hostProposeCalls, callsBeforeEuroFail, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-zero-host-calls`);
 
       // Node count: 4096 nodes (1 array + 4095 leaves) passes vs 4097 fails LIMIT_EXCEEDED
       assert.equal(ctx.proposeIntent(primaryBinding, Array(4095).fill(0)).ok, true, `seed=0x${seed.toString(16)} tag=ext-nodes-4096-pass`);
+      const callsBeforeNodesOver = hostProposeCalls;
       assertRefusal(ctx.proposeIntent(primaryBinding, Array(4096).fill(0)), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-nodes-4097-fail`);
+      assert.equal(hostProposeCalls, callsBeforeNodesOver, `seed=0x${seed.toString(16)} tag=ext-nodes-zero-host-calls`);
       proposeExactLimitHits++;
 
-      // Non-JSON / hostile proposal values -> INVALID_INPUT (and cycle -> INVALID_INPUT; __proto__ never pollutes Object.prototype)
+      // Non-JSON / hostile proposal values + getter trap + throwing Proxy -> INVALID_INPUT (0 getter hits, 0 host calls)
+      let propGetterHits = 0;
+      const getterProp = Object.defineProperty({}, 'secret', { get() { propGetterHits++; return 'SECRET'; }, enumerable: true });
+      const throwingPropProxy = new Proxy({ a: 1 }, { ownKeys() { throw new Error('SECRET_PROP_PROXY'); }, get() { throw new Error('SECRET_PROP_PROXY'); } });
       const cyclic = {};
       cyclic.self = cyclic;
+      const callsBeforeHostileProps = hostProposeCalls;
       for (const [label, badVal] of [
         ['nan', Number.NaN],
         ['inf', Number.POSITIVE_INFINITY],
@@ -541,11 +578,21 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
         ['date', new Date()],
         ['map', new Map()],
         ['cycle', cyclic],
+        ['getter-trap', getterProp],
+        ['throwing-proxy', throwingPropProxy],
       ]) {
-        assertRefusal(ctx.proposeIntent(primaryBinding, badVal), 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=ext-bad-prop-${label}`);
+        const res = ctx.proposeIntent(primaryBinding, badVal);
+        assertRefusal(res, 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=ext-bad-prop-${label}`);
+        assert.equal(JSON.stringify(res.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=ext-bad-prop-${label}-no-leak`);
       }
+      assert.equal(propGetterHits, 0, `seed=0x${seed.toString(16)} tag=ext-prop-getter-zero`);
+      assert.equal(hostProposeCalls, callsBeforeHostileProps, `seed=0x${seed.toString(16)} tag=ext-bad-props-zero-host-calls`);
+
+      // __proto__ becomes an inert own property on a null-prototype frozen object; Object.prototype stays unpolluted
       const protoProp = JSON.parse('{"__proto__":{"polluted":true}}');
+      lastHostPayload = null;
       assert.equal(ctx.proposeIntent(primaryBinding, protoProp).ok, true, `seed=0x${seed.toString(16)} tag=ext-proto-prop-inert`);
+      assert.equal(Object.getPrototypeOf(lastHostPayload.value), null, `seed=0x${seed.toString(16)} tag=ext-proto-prop-null-proto`);
       assert.equal(({}).polluted, undefined, `seed=0x${seed.toString(16)} tag=ext-object-proto-unpolluted`);
 
       // Single-module facade.dispose() isolates disposal to that module; peer ready module stays active!
@@ -577,7 +624,7 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
 
   // Dedicated exact caps, concurrency, AbortSignal, throwing/non-undefined init, multi-version registration, throwing isCurrent, pendingIntentIds cap
   {
-    const tag = 'seed=0xe7029999';
+    const tag = 'seed=0xe7029999 tag=ext-caps-lifecycle';
     const rng = createPrng(0xe7029999);
     const noopHost = {
       readTrade: () => null,
@@ -665,6 +712,7 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
 
       // Mid-flight AbortSignal -> CANCELLED + disposed
       const fAbort = regLife.value.resolve(mAbort.id, 1);
+      assert.ok(fAbort !== null, `${tag}: fAbort resolved`);
       const midAc = new AbortController();
       const pAbort = fAbort.initialize(noopHost, midAc.signal);
       await Promise.resolve();
@@ -675,11 +723,13 @@ test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal s
 
       // Throwing initialize -> UNAVAILABLE (no secret leak); non-undefined value -> INTEGRITY_FAILURE
       const fThrow = regLife.value.resolve(mThrow.id, 1);
+      assert.ok(fThrow !== null, `${tag}: fThrow resolved`);
       const rThrow = await fThrow.initialize(noopHost, new AbortController().signal);
       assertRefusal(rThrow, 'UNAVAILABLE', `${tag}: throwing init UNAVAILABLE`);
       assert.equal(JSON.stringify(rThrow.error).includes('SECRET'), false, `${tag}: throwing init sanitized`);
 
       const fBadVal = regLife.value.resolve(mBadVal.id, 1);
+      assert.ok(fBadVal !== null, `${tag}: fBadVal resolved`);
       assertRefusal(await fBadVal.initialize(noopHost, new AbortController().signal), 'INTEGRITY_FAILURE', `${tag}: non-undefined init value INTEGRITY_FAILURE`);
     } finally {
       await regLife.value.disposeAll();

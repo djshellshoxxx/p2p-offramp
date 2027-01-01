@@ -268,10 +268,37 @@ test('PBT: NIP-01 withinBytes, parseEvent, parseRelayFrame, and matchesFilters e
   assert.ok(parseEvent({ ...baseEv, content: `${'€'.repeat(21_845)}a` }) !== null, `seed=0x${seed.toString(16)} tag=event-content-utf8-exact`);
   assert.equal(parseEvent({ ...baseEv, content: `${'€'.repeat(21_845)}aa` }), null, `seed=0x${seed.toString(16)} tag=event-content-utf8-over`);
 
-  // Exact tag limits: maxTags (32 vs 33), maxTagItems (8 vs 9), empty tag, maxTagItemBytes (256 vs 257)
-  const tags32 = Array.from({ length: FRAME_LIMITS.maxTags }, (_, k) => ['t', `v${k}`]);
-  assert.ok(parseEvent({ ...baseEv, tags: tags32 }) !== null, `seed=0x${seed.toString(16)} tag=tags-32-ok`);
-  assert.equal(parseEvent({ ...baseEv, tags: [...tags32, ['t', 'over']] }), null, `seed=0x${seed.toString(16)} tag=tags-33-fail`);
+  // Exact randomized parseEvent round-trip, deep freezing, key-order invariance, and kind/created_at bounds
+  for (let i = 0; i < 60; i++) {
+    const tag = `seed=0x${seed.toString(16)} tag=event-rt-${i}`;
+    const rawEv = makeRawEvent(rng, {
+      kind: rng.pick([0, 1, 5, 1059, 30078, 65535]),
+      created_at: rng.pick([0, rng.nextInt(1, 0xfffffffe), 0xffffffff]),
+      tags: Array.from({ length: rng.nextInt(0, 4) }, () => [rng.pick(TAG_NAMES), `val-${rng.nextInt(0, 99)}`]),
+      content: rng.pick(['', 'hello', '€🚀', 'x'.repeat(rng.nextInt(1, 64))]),
+    });
+    const parsed = parseEvent(rawEv);
+    assert.ok(parsed !== null, `${tag}: valid event parses`);
+    assertDeepFrozen(parsed, tag);
+    assert.deepEqual(parsed, rawEv, `${tag}: round-trip value preservation`);
+    const shuffled = parseEvent(shuffleObjectKeys(rng, rawEv));
+    assert.deepEqual(shuffled, parsed, `${tag}: key-order invariance`);
+  }
+  for (const [label, badEv] of [
+    ['kind-neg', { ...baseEv, kind: -1 }],
+    ['kind-65536', { ...baseEv, kind: 65536 }],
+    ['kind-frac', { ...baseEv, kind: 1.5 }],
+    ['created-neg', { ...baseEv, created_at: -1 }],
+    ['created-over-u32', { ...baseEv, created_at: 0x1_0000_0000 }],
+    ['created-frac', { ...baseEv, created_at: 100.5 }],
+  ]) {
+    assert.equal(parseEvent(badEv), null, `seed=0x${seed.toString(16)} tag=event-bound-${label}`);
+  }
+
+  // Exact tag limits: maxTags (64 vs 65), maxTagItems (8 vs 9), empty tag, maxTagItemBytes (256 vs 257)
+  const tags64 = Array.from({ length: FRAME_LIMITS.maxTags }, (_, k) => ['t', `v${k}`]);
+  assert.ok(parseEvent({ ...baseEv, tags: tags64 }) !== null, `seed=0x${seed.toString(16)} tag=tags-64-ok`);
+  assert.equal(parseEvent({ ...baseEv, tags: [...tags64, ['t', 'over']] }), null, `seed=0x${seed.toString(16)} tag=tags-65-fail`);
   const items8 = Array.from({ length: FRAME_LIMITS.maxTagItems }, (_, k) => `i${k}`);
   assert.ok(parseEvent({ ...baseEv, tags: [items8] }) !== null, `seed=0x${seed.toString(16)} tag=tag-items-8`);
   assert.equal(parseEvent({ ...baseEv, tags: [[...items8, 'over']] }), null, `seed=0x${seed.toString(16)} tag=tag-items-9`);
@@ -279,11 +306,36 @@ test('PBT: NIP-01 withinBytes, parseEvent, parseRelayFrame, and matchesFilters e
   assert.ok(parseEvent({ ...baseEv, tags: [['t', 'a'.repeat(FRAME_LIMITS.maxTagItemBytes)]] }) !== null, `seed=0x${seed.toString(16)} tag=tag-item-256`);
   assert.equal(parseEvent({ ...baseEv, tags: [['t', 'a'.repeat(FRAME_LIMITS.maxTagItemBytes + 1)]] }), null, `seed=0x${seed.toString(16)} tag=tag-item-257`);
 
-  // parseRelayFrame: subId 64 vs 65 & invalid chars, maxMessageLength 512 vs 513, maxFrameBytes ASCII + UTF-8, bad shapes
-  assert.equal(parseRelayFrame(JSON.stringify(['EOSE', 's'.repeat(64)])).ok, true, `seed=0x${seed.toString(16)} tag=subid-64`);
+  // parseRelayFrame: all 7 variants (EVENT, EOSE, OK true/false, NOTICE, CLOSED, AUTH, COUNT) with exact payload & freeze checks
+  const evFrame = parseRelayFrame(JSON.stringify(['EVENT', 'sub-1', baseEv]));
+  assert.equal(evFrame.ok, true, `seed=0x${seed.toString(16)} tag=frame-event-ok`);
+  assertDeepFrozen(evFrame.frame, `seed=0x${seed.toString(16)} tag=frame-event-frozen`);
+  assert.deepEqual(evFrame.frame, { type: 'EVENT', subId: 'sub-1', event: baseEv }, `seed=0x${seed.toString(16)} tag=frame-event-payload`);
+
+  const eoseFrame = parseRelayFrame(JSON.stringify(['EOSE', 's'.repeat(64)]));
+  assert.equal(eoseFrame.ok, true, `seed=0x${seed.toString(16)} tag=subid-64`);
+  assertDeepFrozen(eoseFrame.frame, `seed=0x${seed.toString(16)} tag=frame-eose-frozen`);
+  assert.deepEqual(eoseFrame.frame, { type: 'EOSE', subId: 's'.repeat(64) }, `seed=0x${seed.toString(16)} tag=frame-eose-payload`);
+
+  for (const accepted of [true, false]) {
+    const okFrame = parseRelayFrame(JSON.stringify(['OK', baseEv.id, accepted, accepted ? '' : 'blocked: rate']));
+    assert.equal(okFrame.ok, true, `seed=0x${seed.toString(16)} tag=frame-ok-${accepted}`);
+    assertDeepFrozen(okFrame.frame, `seed=0x${seed.toString(16)} tag=frame-ok-${accepted}-frozen`);
+    assert.deepEqual(okFrame.frame, { type: 'OK', eventId: baseEv.id, accepted, message: accepted ? '' : 'blocked: rate' }, `seed=0x${seed.toString(16)} tag=frame-ok-${accepted}-payload`);
+  }
+
+  const closedFrame = parseRelayFrame(JSON.stringify(['CLOSED', 'sub-1', 'restricted']));
+  assert.equal(closedFrame.ok, true, `seed=0x${seed.toString(16)} tag=frame-closed-ok`);
+  assertDeepFrozen(closedFrame.frame, `seed=0x${seed.toString(16)} tag=frame-closed-frozen`);
+  assert.deepEqual(closedFrame.frame, { type: 'CLOSED', subId: 'sub-1', message: 'restricted' }, `seed=0x${seed.toString(16)} tag=frame-closed-payload`);
+
+  const noticeFrame = parseRelayFrame(JSON.stringify(['NOTICE', 'm'.repeat(FRAME_LIMITS.maxMessageLength)]));
+  assert.equal(noticeFrame.ok, true, `seed=0x${seed.toString(16)} tag=msg-512`);
+  assertDeepFrozen(noticeFrame.frame, `seed=0x${seed.toString(16)} tag=frame-notice-frozen`);
+  assert.deepEqual(noticeFrame.frame, { type: 'NOTICE', message: 'm'.repeat(FRAME_LIMITS.maxMessageLength) }, `seed=0x${seed.toString(16)} tag=frame-notice-payload`);
+
   assert.deepEqual(parseRelayFrame(JSON.stringify(['EOSE', 's'.repeat(65)])), { ok: false, reason: 'malformed' }, `seed=0x${seed.toString(16)} tag=subid-65`);
   assert.deepEqual(parseRelayFrame(JSON.stringify(['EOSE', 'bad sub'])), { ok: false, reason: 'malformed' }, `seed=0x${seed.toString(16)} tag=subid-space`);
-  assert.equal(parseRelayFrame(JSON.stringify(['NOTICE', 'm'.repeat(FRAME_LIMITS.maxMessageLength)])).ok, true, `seed=0x${seed.toString(16)} tag=msg-512`);
   assert.deepEqual(parseRelayFrame(JSON.stringify(['NOTICE', 'm'.repeat(FRAME_LIMITS.maxMessageLength + 1)])), { ok: false, reason: 'malformed' }, `seed=0x${seed.toString(16)} tag=msg-513`);
   assert.deepEqual(parseRelayFrame(12345), { ok: false, reason: 'malformed' }, `seed=0x${seed.toString(16)} tag=frame-non-string`);
   assert.deepEqual(parseRelayFrame('{not-json'), { ok: false, reason: 'malformed' }, `seed=0x${seed.toString(16)} tag=frame-bad-json`);
@@ -509,8 +561,9 @@ test('PBT: PublicAdV1 adTags/serializeAd/parseAdContent bijection, validateAdEve
   await assert.rejects(() => createDeletionEvent(goodCrypto, author, 'not-hex', created), /INVALID_AD/, `seed=0x${seed.toString(16)} tag=createDeletionEvent-bad-order`);
 });
 
-test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-circular ground-truth model, retirement floors, fair-share bounds, sort)', () => {
-  const seeds = [0x0e1a0003, 0x0e1a0004, 0x0e1a0005];
+test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (exact ground-truth model, retirement floors, fair-share bounds, sort)', () => {
+  // Include 0x0e1a000d explicitly (reproducer seed for prior tombstone-floor vs stale-revision distinction)
+  const seeds = [0x0e1a0003, 0x0e1a0004, 0x0e1a0005, 0x0e1a000d];
   const seedsLabel = `seeds=[${seeds.map(s => `0x${s.toString(16)}`).join(',')}]`;
 
   let acceptHits = 0;
@@ -540,16 +593,147 @@ test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-cir
       orderPool.push({ author, orderId, key: adKey(author, orderId), nextRev: 1 });
     }
 
-    // Independent ground-truth behavioral tracker (ZERO calls to SUT parseEvent/validateAdEvent/parseDeletion)
-    // Tracks per-key semantic expectations: highest seen live/deleted/retired revision floor, live state, known events.
+    // Independent ground-truth behavioral model (ZERO calls to SUT parseEvent/validateAdEvent/parseDeletion)
     const liveKeys = new Map(); // key -> { eventId, revision, createdAt, expiresAt, amountMin, conflict: boolean, conflictingIds: Set<string> }
     const deletedBounds = new Map(); // key -> { createdAt, minRev }
-    const retiredFloor = new Map(); // key -> min revision floor required after expiry/eviction/conflict/deletion
+    const retiredFloor = new Map(); // key -> inclusive minimum allowed revision after retirement/deletion/conflict
     const seenEvents = [];
+
+    const raiseFloors = (key, floor) => {
+      if (floor > (retiredFloor.get(key) ?? 0)) retiredFloor.set(key, floor);
+      const del = deletedBounds.get(key);
+      if (del !== undefined && floor > del.minRev) del.minRev = floor;
+    };
+
+    const sweepModel = () => {
+      for (const [k, meta] of [...liveKeys.entries()]) {
+        if (clockNow >= meta.expiresAt) {
+          raiseFloors(k, meta.conflict ? meta.revision + 1 : meta.revision);
+          liveKeys.delete(k);
+        }
+      }
+    };
+
+    // Computes exact expected IngestResult from ground-truth metadata (no SUT parser calls)
+    const predictAdIngest = (meta) => {
+      if (!meta.validSig) return { expected: 'invalid', evicted: null };
+      if (clockNow >= meta.expiresAt) return { expected: 'expired', evicted: null };
+      const del = deletedBounds.get(meta.key);
+      if (del !== undefined && meta.createdAt <= del.createdAt) {
+        if (liveKeys.has(meta.key)) sweepModel();
+        const existing = liveKeys.get(meta.key);
+        if (existing) {
+          if (meta.revision > existing.revision) {
+            liveKeys.delete(meta.key);
+            raiseFloors(meta.key, meta.revision + 1);
+            return { expected: 'deleted', evicted: null };
+          }
+          if (meta.revision === existing.revision) {
+            if (meta.eventId === existing.eventId || existing.conflictingIds.has(meta.eventId)) {
+              return { expected: 'duplicate', evicted: null };
+            }
+            existing.conflict = true;
+            if (existing.conflictingIds.size < 8) existing.conflictingIds.add(meta.eventId);
+            raiseFloors(meta.key, existing.revision + 1);
+            return { expected: 'conflict', evicted: null };
+          }
+          raiseFloors(meta.key, meta.revision + 1);
+          return { expected: 'deleted', evicted: null };
+        }
+        raiseFloors(meta.key, meta.revision + 1);
+        return { expected: 'deleted', evicted: null };
+      }
+
+      sweepModel();
+      const existing = liveKeys.get(meta.key);
+      if (existing) {
+        if (meta.revision < existing.revision) return { expected: 'stale-revision', evicted: null };
+        if (meta.revision === existing.revision) {
+          if (meta.eventId === existing.eventId || existing.conflictingIds.has(meta.eventId)) {
+            return { expected: 'duplicate', evicted: null };
+          }
+          existing.conflict = true;
+          if (existing.conflictingIds.size < 8) existing.conflictingIds.add(meta.eventId);
+          return { expected: 'conflict', evicted: null };
+        }
+        const wasConflict = existing.conflict;
+        liveKeys.set(meta.key, {
+          eventId: meta.eventId,
+          revision: meta.revision,
+          createdAt: meta.createdAt,
+          expiresAt: meta.expiresAt,
+          amountMin: meta.amountMin,
+          conflict: false,
+          conflictingIds: new Set(),
+        });
+        if (del !== undefined && meta.revision > del.minRev) del.minRev = meta.revision;
+        return { expected: 'replaced', evicted: null, resolvedConflict: wasConflict };
+      }
+
+      const floor = Math.max(del?.minRev ?? 0, retiredFloor.get(meta.key) ?? 0);
+      if (meta.revision < floor) return { expected: 'stale-revision', evicted: null };
+
+      let evicted = null;
+      if (liveKeys.size >= maxOrders) {
+        // Evict soonest-expiring live entry across ALL live entries (including conflicting entries)
+        let victimKey = null;
+        let minExp = Infinity;
+        for (const [k, m] of liveKeys.entries()) {
+          if (m.expiresAt < minExp) {
+            minExp = m.expiresAt;
+            victimKey = k;
+          }
+        }
+        const victimMeta = liveKeys.get(victimKey);
+        raiseFloors(victimKey, victimMeta.conflict ? victimMeta.revision + 1 : victimMeta.revision);
+        liveKeys.delete(victimKey);
+        evicted = { key: victimKey, expiresAt: victimMeta.expiresAt, minExp };
+      }
+      liveKeys.set(meta.key, {
+        eventId: meta.eventId,
+        revision: meta.revision,
+        createdAt: meta.createdAt,
+        expiresAt: meta.expiresAt,
+        amountMin: meta.amountMin,
+        conflict: false,
+        conflictingIds: new Set(),
+      });
+      if (del !== undefined && meta.revision > del.minRev) del.minRev = meta.revision;
+      return { expected: 'accepted', evicted };
+    };
+
+    const recordOutcome = (expected, evicted, resolvedConflict, tag) => {
+      if (expected === 'accepted') {
+        acceptHits++;
+        if (evicted !== null) {
+          assert.equal(evicted.expiresAt, evicted.minExp, `${tag}: evicted victim had minimum expiresAt`);
+          assert.deepEqual(book.revalidate(evicted.key), { ok: false, reason: 'unknown' }, `${tag}: evicted victim removed from book`);
+          evictionHits++;
+        }
+      } else if (expected === 'replaced') {
+        replaceHits++;
+        if (resolvedConflict) postConflictUpgradeHits++;
+      } else if (expected === 'duplicate') {
+        dupHits++;
+      } else if (expected === 'stale-revision') {
+        staleHits++;
+      } else if (expected === 'conflict') {
+        conflictHits++;
+      } else if (expected === 'deleted') {
+        deleteHits++;
+      } else if (expected === 'expired') {
+        expiredHits++;
+      } else if (expected === 'invalid') {
+        invalidHits++;
+      } else {
+        assert.fail(`${tag}: unhandled IngestResult ${expected}`);
+      }
+    };
 
     const assertGlobalInvariants = (tag) => {
       assert.ok(book.size <= maxOrders, `${tag}: size <= maxOrders (${book.size} <= ${maxOrders})`);
       const listed = book.list();
+      assert.equal(book.size, liveKeys.size, `${tag}: book.size matches model liveKeys.size after sweep`);
       assert.equal(Array.isArray(listed), true, `${tag}: list() returns array`);
       for (const item of listed) assertDeepFrozen(item, tag);
       // Strict deterministic ordering: amountMin asc, ties by eventId asc
@@ -563,27 +747,28 @@ test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-cir
           `${tag}: deterministic ordering at ${i}`,
         );
       }
-      // Every listed ad must be unexpired, non-conflicting, and pass revalidate()
       const listedKeys = new Set();
       for (const item of listed) {
         assert.ok(clockNow < Number(item.ad.expiresAtSeconds), `${tag}: listed ad is never expired`);
         assert.equal(item.authority, 'relay-discovery-only', `${tag}: listed authority tag`);
         assert.equal(listedKeys.has(item.key), false, `${tag}: unique keys in list()`);
         listedKeys.add(item.key);
-        const rv = book.revalidate(item.key);
-        assert.equal(rv.ok, true, `${tag}: listed ad passes revalidate()`);
-        assert.equal(rv.ad.eventId, item.eventId, `${tag}: revalidate eventId matches list()`);
       }
-      // Verify revalidate() across ALL tracked keys in orderPool!
+      // Verify exact revalidate() parity across ALL tracked keys in orderPool
       for (const slot of orderPool) {
         const rv = book.revalidate(slot.key);
         const live = liveKeys.get(slot.key);
-        if (rv.ok) {
-          assert.ok(listedKeys.has(slot.key), `${tag}: revalidated-ok key must appear in list()`);
-          assert.ok(!live || !live.conflict, `${tag}: conflicting key must never validate ok`);
+        if (live && !live.conflict) {
+          assert.equal(rv.ok, true, `${tag}: live non-conflicting key validates ok`);
+          assert.equal(rv.ad.eventId, live.eventId, `${tag}: revalidate eventId matches model`);
+          assert.ok(listedKeys.has(slot.key), `${tag}: live non-conflicting key present in list()`);
           assert.ok(clockNow < Number(rv.ad.ad.expiresAtSeconds), `${tag}: revalidated-ok ad not expired`);
+        } else if (live && live.conflict) {
+          assert.deepEqual(rv, { ok: false, reason: 'conflict' }, `${tag}: conflicting key reports conflict`);
+          assert.equal(listedKeys.has(slot.key), false, `${tag}: conflicting key hidden from list()`);
         } else {
-          assert.equal(listedKeys.has(slot.key), false, `${tag}: failed revalidate key must not appear in list()`);
+          assert.deepEqual(rv, { ok: false, reason: 'unknown' }, `${tag}: absent key reports unknown`);
+          assert.equal(listedKeys.has(slot.key), false, `${tag}: absent key hidden from list()`);
         }
       }
     };
@@ -597,7 +782,7 @@ test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-cir
         const mode = rng.nextInt(0, 6);
         const live = liveKeys.get(slot.key);
         let rev;
-        if (mode === 0 && live) rev = live.revision; // potential same-revision conflict
+        if (mode === 0 && live) rev = live.revision; // same-revision conflict
         else if (mode === 1 && live && live.revision > 1) rev = live.revision - 1; // stale downgrade
         else rev = slot.nextRev++;
 
@@ -614,68 +799,18 @@ test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-cir
         const validSig = rng.nextInt(0, 12) !== 0;
         if (validSig) validIds.add(ev.id);
 
-        const prevLiveKeys = new Set(book.list().map(a => a.key));
+        const meta = { key: slot.key, eventId: ev.id, revision: rev, createdAt, expiresAt, amountMin: ad.amountMin, validSig };
+        const { expected, evicted, resolvedConflict } = predictAdIngest(meta);
         const res = book.ingest(ev);
-        seenEvents.push({ ev, slot, ad, createdAt, expiresAt, validSig });
-
-        if (!validSig) {
-          assert.equal(res, 'invalid', `${tag}: unverified signature refused`);
-          invalidHits++;
-        } else if (makeExpired) {
-          assert.equal(res, 'expired', `${tag}: expired ad refused`);
-          expiredHits++;
-        } else {
-          const del = deletedBounds.get(slot.key);
-          const floor = retiredFloor.get(slot.key) ?? 0;
-          if (del && (createdAt <= del.createdAt || rev < del.minRev)) {
-            assert.equal(res, 'deleted', `${tag}: deleted bound rejects ad`);
-            deleteHits++;
-          } else if (res === 'accepted') {
-            assert.ok(rev >= floor, `${tag}: accepted rev ${rev} meets retired floor ${floor}`);
-            liveKeys.set(slot.key, { eventId: ev.id, revision: rev, createdAt, expiresAt, amountMin: ad.amountMin, conflict: false, conflictingIds: new Set() });
-            acceptHits++;
-            // Check if a prior live key was evicted by capacity!
-            for (const pk of prevLiveKeys) {
-              if (pk !== slot.key && book.revalidate(pk).ok === false && book.revalidate(pk).reason === 'unknown') {
-                const evictedMeta = liveKeys.get(pk);
-                if (evictedMeta) {
-                  retiredFloor.set(pk, Math.max(retiredFloor.get(pk) ?? 0, evictedMeta.conflict ? evictedMeta.revision + 1 : evictedMeta.revision));
-                  liveKeys.delete(pk);
-                }
-                evictionHits++;
-              }
-            }
-          } else if (res === 'replaced') {
-            assert.ok(live && rev > live.revision, `${tag}: replaced requires strictly higher revision`);
-            if (live.conflict) postConflictUpgradeHits++;
-            liveKeys.set(slot.key, { eventId: ev.id, revision: rev, createdAt, expiresAt, amountMin: ad.amountMin, conflict: false, conflictingIds: new Set() });
-            replaceHits++;
-          } else if (res === 'conflict') {
-            assert.ok(live && rev === live.revision, `${tag}: conflict occurs on equal revision`);
-            live.conflict = true;
-            live.conflictingIds.add(ev.id);
-            conflictHits++;
-          } else if (res === 'stale-revision') {
-            staleHits++;
-          } else if (res === 'duplicate') {
-            dupHits++;
-          }
-        }
+        assert.equal(res, expected, `${tag}: exact IngestResult parity`);
+        recordOutcome(expected, evicted, resolvedConflict, tag);
+        seenEvents.push({ ev, meta });
       } else if (roll < 70 && seenEvents.length > 0) {
         const picked = rng.pick(seenEvents);
+        const { expected, evicted, resolvedConflict } = predictAdIngest(picked.meta);
         const res = book.ingest(picked.ev);
-        if (!picked.validSig) {
-          assert.equal(res, 'invalid', `${tag}: replay invalid`);
-          invalidHits++;
-        } else if (res === 'duplicate') {
-          dupHits++;
-        } else if (res === 'expired') {
-          expiredHits++;
-        } else if (res === 'stale-revision') {
-          staleHits++;
-        } else if (res === 'deleted') {
-          deleteHits++;
-        }
+        assert.equal(res, expected, `${tag}: exact replay IngestResult parity`);
+        recordOutcome(expected, evicted, resolvedConflict, tag);
       } else if (roll < 84) {
         const slot = rng.pick(orderPool);
         const delEv = makeIndependentDeletionEvent(rng, slot.author, slot.orderId, clockNow);
@@ -688,18 +823,13 @@ test('PBT: createOrderBook multi-seed PRNG stateful behavioral campaign (non-cir
         if (live && live.createdAt <= clockNow) {
           minRev = Math.max(minRev, live.revision + 1);
           liveKeys.delete(slot.key);
+          raiseFloors(slot.key, minRev);
         }
         deletedBounds.set(slot.key, { createdAt: Math.max(prevDel?.createdAt ?? 0, clockNow), minRev });
         deleteHits++;
       } else {
         clockNow += rng.nextInt(5, 800);
-        // Update liveKeys for any expired entries
-        for (const [k, meta] of [...liveKeys.entries()]) {
-          if (clockNow >= meta.expiresAt) {
-            retiredFloor.set(k, Math.max(retiredFloor.get(k) ?? 0, meta.conflict ? meta.revision + 1 : meta.revision));
-            liveKeys.delete(k);
-          }
-        }
+        sweepModel();
       }
 
       assertGlobalInvariants(tag);

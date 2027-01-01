@@ -512,12 +512,21 @@ test('PBT: createSavedReviewFavorites multi-seed PRNG stateful model-checked cam
     assert.equal(mgrRes.ok, true, `${seedTag} tag=fav-conc-create`);
     const mgr = mgrRes.value;
     try {
-      // 1. Overlapping call -> CONFLICT, and mid-flight mgr.cancel() before write -> CANCELLED with 0 writes
+      // 1. Overlapping call -> CONFLICT, and mid-flight mgr.cancel() while paused inside commit -> CANCELLED with 0 writes
       const gate = deferred();
-      vault.setBeforeCommit(async ops => { if (ops.length > 0) await gate.promise; });
+      const entered1 = deferred();
+      let enterCount1 = 0;
+      vault.setBeforeCommit(async ops => {
+        if (ops.length > 0) {
+          enterCount1++;
+          entered1.resolve();
+          await gate.promise;
+        }
+      });
       const writesBefore = vault.writes;
       const inflight = mgr.set(r0, true, 0);
-      await Promise.resolve();
+      await entered1.promise;
+      assert.equal(enterCount1, 1, `${seedTag} tag=fav-gate1-entered`);
       const overlap = await mgr.list();
       assert.equal(overlap.ok, false, `${seedTag} tag=fav-overlap-refused`);
       assert.equal(overlap.error.code, 'CONFLICT', `${seedTag} tag=fav-overlap-code`);
@@ -529,12 +538,21 @@ test('PBT: createSavedReviewFavorites multi-seed PRNG stateful model-checked cam
       assert.equal(vault.writes, writesBefore, `${seedTag} tag=fav-cancel-zero-writes`);
       vault.setBeforeCommit(null);
 
-      // 2. Mid-flight AbortSignal abort before write -> CANCELLED with 0 writes
+      // 2. Mid-flight AbortSignal abort while paused inside commit -> CANCELLED with 0 writes
       const gate2 = deferred();
+      const entered2 = deferred();
+      let enterCount2 = 0;
       const ac = new AbortController();
-      vault.setBeforeCommit(async ops => { if (ops.length > 0) await gate2.promise; });
+      vault.setBeforeCommit(async ops => {
+        if (ops.length > 0) {
+          enterCount2++;
+          entered2.resolve();
+          await gate2.promise;
+        }
+      });
       const inflight2 = mgr.set(r0, true, 0, ac.signal);
-      await Promise.resolve();
+      await entered2.promise;
+      assert.equal(enterCount2, 1, `${seedTag} tag=fav-gate2-entered`);
       ac.abort();
       gate2.resolve();
       const sigCancelled = await inflight2;
@@ -744,6 +762,7 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
             : rng.nextInt(0, MAX_TRADE_TEMPLATES - 1);
           const existed = slots.has(slot);
           const plan = await store.plan(modelRev, { kind: 'remove-template', slot });
+          pendingPreviewId = null; // Every plan() clears any prior pending preview even on NOT_FOUND
           if (!existed) {
             assert.equal(plan.ok, false, `${tag}: remove-template on absent slot refuses NOT_FOUND`);
             assert.equal(plan.error.code, 'NOT_FOUND', `${tag}: remove-template absent NOT_FOUND`);
@@ -753,7 +772,6 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
             assert.equal(plan.ok, true, `${tag}: remove-template plan succeeds`);
             assertDeepFrozen(plan, tag);
             assert.equal(plan.value.clearsRepeatDefault, repeatSlot === slot, `${tag}: remove plan clearsRepeatDefault matches`);
-            pendingPreviewId = null;
             const writesBefore = vault.writes;
             const committed = await store.commit(plan.value.previewId, modelRev, validConsent);
             assert.equal(committed.ok, true, `${tag}: remove-template commit succeeds`);
@@ -776,6 +794,7 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
         } else if (roll < 74) {
           const slot = rng.nextInt(0, MAX_TRADE_TEMPLATES - 1);
           const plan = await store.plan(modelRev, { kind: 'set-repeat-default', slot });
+          pendingPreviewId = null; // Every plan() clears any prior pending preview even on NOT_FOUND
           if (!slots.has(slot)) {
             assert.equal(plan.ok, false, `${tag}: set-repeat on missing slot refuses NOT_FOUND`);
             assert.equal(plan.error.code, 'NOT_FOUND', `${tag}: set-repeat NOT_FOUND`);
@@ -786,7 +805,6 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
             assertDeepFrozen(plan, tag);
             const willChange = repeatSlot !== slot;
             assert.equal(plan.value.revision, modelRev, `${tag}: set-repeat plan revision`);
-            pendingPreviewId = null;
             const writesBefore = vault.writes;
             const committed = await store.commit(plan.value.previewId, modelRev, validConsent);
             assert.equal(committed.ok, true, `${tag}: set-repeat commit succeeds`);
@@ -809,10 +827,11 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
           }
         } else if (roll < 84) {
           const plan = await store.plan(modelRev, { kind: 'set-repeat-default', slot: null });
+          pendingPreviewId = null;
           assert.equal(plan.ok, true, `${tag}: clear-repeat plan succeeds`);
+          assertDeepFrozen(plan, tag);
           const willChange = repeatSlot !== null;
           assert.equal(plan.value.clearsRepeatDefault, willChange, `${tag}: clear-repeat clearsRepeatDefault matches`);
-          pendingPreviewId = null;
           const writesBefore = vault.writes;
           const committed = await store.commit(plan.value.previewId, modelRev, validConsent);
           assert.equal(committed.ok, true, `${tag}: clear-repeat commit succeeds`);
@@ -832,10 +851,16 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
             persisted: true,
             sessionCurrent: true,
           }, `${tag}: clear-repeat receipt`);
-        } else if (roll < 92 && pendingPreviewId !== null) {
+        } else if (roll < 92) {
+          if (pendingPreviewId === null) {
+            const pLive = await store.plan(modelRev, { kind: 'put-template', slot: rng.nextInt(0, MAX_TRADE_TEMPLATES - 1), defaults: makeDefaults(rng) });
+            assert.equal(pLive.ok, true, `${tag}: live plan before cancel succeeds`);
+            pendingPreviewId = pLive.value.previewId;
+          }
+          // pendingPreviewId is guaranteed live right now (no intervening plan() cleared it)
           store.cancel();
           const afterCancel = await store.commit(pendingPreviewId, modelRev, validConsent);
-          assert.equal(afterCancel.ok, false, `${tag}: cancel invalidates pending preview`);
+          assert.equal(afterCancel.ok, false, `${tag}: cancel invalidates live pending preview`);
           assert.equal(afterCancel.error.code, 'NOT_FOUND', `${tag}: after cancel NOT_FOUND`);
           pendingPreviewId = null;
           cancelInvalidatesPreviewHits++;
@@ -1067,11 +1092,20 @@ test('PBT: createTradeDraftStore multi-seed PRNG stateful campaign, schema bound
         assert.equal(pInit.ok, true, `${seedTag} tag=draft-conc-plan0`);
 
         const gate = deferred();
+        const entered = deferred();
+        let enterCount = 0;
         const ac = new AbortController();
-        vault.setBeforeCommit(async ops => { if (ops.length > 0) await gate.promise; });
+        vault.setBeforeCommit(async ops => {
+          if (ops.length > 0) {
+            enterCount++;
+            entered.resolve();
+            await gate.promise;
+          }
+        });
         const writesBefore = vault.writes;
         const inflight = s.commit(pInit.value.previewId, 0, validConsent, ac.signal);
-        await Promise.resolve();
+        await entered.promise;
+        assert.equal(enterCount, 1, `${seedTag} tag=draft-gate-entered`);
         const busyRes = await s.load();
         assert.equal(busyRes.ok, false, `${seedTag} tag=draft-overlap-busy`);
         assert.equal(busyRes.error.code, 'BUSY', `${seedTag} tag=draft-overlap-busy-code`);

@@ -525,7 +525,7 @@ test('PBT: SessionTransportPolicy multi-seed PRNG stateful lifecycle campaign (g
 });
 
 test('PBT: SessionTransportPolicy concurrency caps, mid-flight cancellation, blocked-adapter cap, observer batching, and hostile registry/input guards', async t => {
-  const tag = 'seed=0x70500999';
+  const tag = 'seed=0x70500999 tag=tp-caps-guards';
   t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
     // 1. Default production constructor has empty fail-closed authority across all channels (including wallet)
@@ -632,31 +632,35 @@ test('PBT: SessionTransportPolicy concurrency caps, mid-flight cancellation, blo
         sMid.dispose();
         assert.equal(revokedCalls, 1, `${tag}: onRevoked not fired twice on dispose`);
 
-        // Throwing onRevoked does not prevent sibling scope revocation; mid-flight invalidate/setMode/revoke/expiry suppress late result
-        for (const [label, trigger] of [
-          ['invalidate', () => broker.invalidate()],
-          ['setMode', () => broker.setMode('strict')],
-          ['revoke', () => broker.revoke('adapter-rpc')],
-          ['expiry', () => { now = reg.configFor('rpc').expiresAt; }],
-        ]) {
-          reg.triggerRegistryChange();
-          broker.setMode('ordinary');
-          reg.configFor('rpc').expiresAt = now + 50_000;
-          let siblingRevoked = 0;
-          const pThrow = broker.authorize({ channel: 'rpc', endpointId: 'rpc-ep', method: 'read' });
-          const pSib = broker.authorize({ channel: 'rpc', endpointId: 'rpc-ep', method: 'read' });
-          const sThrow = broker.capture(pThrow, { onRevoked: () => { throw new Error('SECRET_ONREVOKED'); } });
-          const sSib = broker.capture(pSib, { onRevoked: () => { siblingRevoked++; } });
-          assert.equal(isObject(sThrow) && isObject(sSib), true, `${tag}: mid-${label}-caps`);
-          const g = deferred();
-          const pending = sSib.run(() => g.promise);
-          trigger();
-          g.resolve('SECRET_LATE_VALUE');
-          const res = await pending;
-          assert.deepEqual(res, { ok: false, error: 'CANCELLED' }, `${tag}: mid-${label} suppresses late result`);
-          if (label !== 'expiry') assert.equal(siblingRevoked, 1, `${tag}: mid-${label} isolated throwing onRevoked`);
-          sThrow.dispose();
-          sSib.dispose();
+        // Throwing onRevoked does not prevent sibling scope revocation; mid-flight invalidate/setMode/revoke/expiry/dispose all suppress late result & fire siblingRevoked === 1
+        for (const label of ['invalidate', 'setMode', 'revoke', 'expiry', 'dispose']) {
+          let localNow = 1000;
+          const localReg = createMockRegistry(defaultChannelConfigs(localNow + 50_000));
+          const localBroker = new SessionTransportPolicy({ trustedRegistry: localReg, now: () => localNow });
+          try {
+            let siblingRevoked = 0;
+            const pThrow = localBroker.authorize({ channel: 'rpc', endpointId: 'rpc-ep', method: 'read' });
+            const pSib = localBroker.authorize({ channel: 'rpc', endpointId: 'rpc-ep', method: 'read' });
+            const sThrow = localBroker.capture(pThrow, { onRevoked: () => { throw new Error('SECRET_ONREVOKED'); } });
+            const sSib = localBroker.capture(pSib, { onRevoked: () => { siblingRevoked++; } });
+            assert.equal(isObject(sThrow) && isObject(sSib), true, `${tag}: mid-${label}-caps`);
+            const g = deferred();
+            const pending = sSib.run(() => g.promise);
+            if (label === 'invalidate') localBroker.invalidate();
+            else if (label === 'setMode') localBroker.setMode('strict');
+            else if (label === 'revoke') localBroker.revoke('adapter-rpc');
+            else if (label === 'expiry') localNow = localReg.configFor('rpc').expiresAt;
+            else localBroker.dispose();
+            g.resolve('SECRET_LATE_VALUE');
+            const res = await pending;
+            assert.deepEqual(res, { ok: false, error: 'CANCELLED' }, `${tag}: mid-${label} suppresses late result`);
+            assert.equal(siblingRevoked, 1, `${tag}: mid-${label} isolated throwing onRevoked and revoked sibling once`);
+            sThrow.dispose();
+            sSib.dispose();
+          } finally {
+            localBroker.dispose();
+          }
+          assert.equal(localReg.activeGrantCount, 0, `${tag}: mid-${label} drained grants`);
         }
       } finally {
         broker.dispose();
@@ -664,39 +668,54 @@ test('PBT: SessionTransportPolicy concurrency caps, mid-flight cancellation, blo
       assert.equal(reg.activeGrantCount, 0, `${tag}: mid-flight test drained grants`);
     }
 
-    // 4. Microtask observer batching (coalescing, throwing observer isolation, bounded reentrant catch-up, post-dispose)
+    // 4. Microtask observer batching (exact pure coalescing === 1, exact reentrant bound 1/2, synchronous post-dispose subscribeInvalidation)
     {
       let now = 1000;
       const reg = createMockRegistry(defaultChannelConfigs(now + 100_000));
       const broker = new SessionTransportPolicy({ trustedRegistry: reg, now: () => now });
       try {
-        let obsCalls = 0;
-        let reentrantCalls = 0;
+        // 4a. Pure coalescing without mutator: 3 synchronous transitions -> exact 1 microtask call, throwing observer isolated
+        let coalescedCalls = 0;
         const uBad = broker.subscribeInvalidation(() => { throw new Error('SECRET_OBS_FAULT'); });
-        const uGood = broker.subscribeInvalidation(() => { obsCalls++; });
-        const uRe = broker.subscribeInvalidation(() => {
-          reentrantCalls++;
-          if (reentrantCalls < 20) broker.invalidate();
-        });
-        // Multiple synchronous transitions coalesce into batched microtask notification
+        const uGood = broker.subscribeInvalidation(() => { coalescedCalls++; });
         broker.invalidate();
         broker.invalidate();
         broker.setMode('strict');
-        assert.equal(obsCalls, 0, `${tag}: observers run in microtask, not synchronously`);
+        assert.equal(coalescedCalls, 0, `${tag}: observers run in microtask, not synchronously`);
         await Promise.resolve();
-        await Promise.resolve();
-        assert.ok(obsCalls >= 1 && obsCalls <= 10, `${tag}: coalesced and bounded catch-up (${obsCalls})`);
-        assert.ok(reentrantCalls >= 1 && reentrantCalls <= 10, `${tag}: reentrant observer bounded (${reentrantCalls})`);
+        assert.equal(coalescedCalls, 1, `${tag}: 3 synchronous transitions coalesce into exact 1 observer call`);
         uBad();
         uGood();
-        uRe();
 
-        // Post-dispose notification and post-dispose setMode/invalidate/revoke are fail-closed
-        let postDisposeNotified = 0;
-        broker.subscribeInvalidation(() => { postDisposeNotified++; });
+        // 4b. Bounded reentrant catch-up: one mutating observer fires once while stable observer sees exactly 2 passes
+        let reentrantCalls = 0;
+        let stableCalls = 0;
+        const uRe = broker.subscribeInvalidation(() => {
+          reentrantCalls++;
+          broker.invalidate();
+        });
+        const uStable = broker.subscribeInvalidation(() => { stableCalls++; });
+        broker.invalidate();
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(reentrantCalls, 1, `${tag}: reentrant mutator capped at exact 1 pass`);
+        assert.equal(stableCalls, 2, `${tag}: stable observer catches up cleanly in exact 2 passes`);
+        uRe();
+        uStable();
+
+        // 4c. Pre-dispose observer notified + post-dispose subscribeInvalidation invokes synchronously once & returns safe no-op unsub
+        let preDisposeNotified = 0;
+        broker.subscribeInvalidation(() => { preDisposeNotified++; });
         broker.dispose();
         await Promise.resolve();
-        assert.ok(postDisposeNotified >= 1, `${tag}: dispose notifies observers`);
+        assert.equal(preDisposeNotified, 1, `${tag}: dispose notifies pre-existing observers once`);
+
+        let postDisposeSyncCalls = 0;
+        const postUnsub = broker.subscribeInvalidation(() => { postDisposeSyncCalls++; });
+        assert.equal(postDisposeSyncCalls, 1, `${tag}: post-dispose subscribeInvalidation invokes synchronously once`);
+        assert.equal(typeof postUnsub, 'function', `${tag}: post-dispose subscribeInvalidation returns no-op unsub`);
+        postUnsub();
+
         assert.equal(broker.setMode('ordinary'), 'POLICY_BLOCKED', `${tag}: post-dispose setMode POLICY_BLOCKED`);
         assert.equal(broker.invalidate(), 'POLICY_BLOCKED', `${tag}: post-dispose invalidate POLICY_BLOCKED`);
         assert.equal(broker.revoke('adapter-rpc'), 'POLICY_BLOCKED', `${tag}: post-dispose revoke POLICY_BLOCKED`);
