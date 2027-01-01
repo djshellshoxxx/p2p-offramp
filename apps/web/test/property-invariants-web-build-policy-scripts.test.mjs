@@ -376,6 +376,7 @@ test('PBT: artifact-policy inspectApplicationSource, safeArtifactPath, and inspe
     ['css-at-import', { 'assets/a.css': '@import "./b.css";' }, 'assets/a.css'],
     ['css-external-url', { 'assets/a.css': 'body { background: url(https://example.invalid/a.png); }' }, 'assets/a.css'],
     ['css-dotdot-url', { 'assets/a.css': 'body { background: url(../secret.png); }' }, 'assets/a.css'],
+    ['css-mid-dotdot-url', { 'assets/a.css': 'body { background: url(./a/../secret.png); }' }, 'assets/a.css'],
     ['js-import-https', { 'assets/a.js': 'import("https://example.invalid/x.js");' }, 'assets/a.js'],
     ['js-import-http', { 'assets/a.js': 'import("http://example.invalid/x.js");' }, 'assets/a.js'],
     ['js-import-proto-rel', { 'assets/a.js': 'import "//example.invalid/x.js";' }, 'assets/a.js'],
@@ -477,6 +478,18 @@ test('PBT: qr-build-policy exact decoder module set, graph pin, artifact isolati
     `${tag}: drifted jsqr sha256 refused with QR_DECODER_PIN`,
   );
   assert.throws(() => qrDecoderGraph(validModules, {}, repoPath), /^Error: QR_DECODER_ASSET$/, `${tag}: missing entry chunk refused`);
+  assert.throws(
+    () => qrDecoderGraph(
+      validModules,
+      {
+        ...validBundle,
+        'assets/decode.worker-Two2.js': { type: 'chunk', isEntry: true, fileName: 'assets/decode.worker-Two2.js', facadeModuleId: `/repo/${QR_DECODER_ENTRY}`, code: 'export default 2;' },
+      },
+      repoPath,
+    ),
+    /^Error: QR_DECODER_ASSET$/,
+    `${tag}: two entry chunks refused`,
+  );
   assert.throws(
     () => qrDecoderGraph(validModules, { 'assets/other.js': { type: 'chunk', isEntry: true, fileName: 'assets/other.js', facadeModuleId: `/repo/${QR_DECODER_ENTRY}`, code: '' } }, repoPath),
     /^Error: QR_DECODER_ASSET$/,
@@ -858,6 +871,12 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
   const injected = docPlugin.transformIndexHtml.handler('<html><head><!-- OFFLINE_CONTENT_POLICY --><script src="./a.js"></script></head></html>');
   assert.equal(injected.includes('http-equiv="Content-Security-Policy"'), true, `${tag}: CSP meta injected before script`);
 
+  // Header delivery does not inject a meta CSP, so a script tag before the placeholder is permitted (kills delivery === 'meta' -> true).
+  const headerPlugin = staticBuildPlugin(ROOT, 'header', false);
+  const headerInjected = headerPlugin.transformIndexHtml.handler('<html><head><script src="./a.js"></script><!-- OFFLINE_CONTENT_POLICY --></head></html>');
+  assert.equal(headerInjected.includes('<!-- OFFLINE_CONTENT_POLICY -->'), false, `${tag}: header delivery replaces placeholder even after script`);
+  assert.equal(headerInjected.includes('http-equiv="Content-Security-Policy"'), false, `${tag}: header delivery omits meta CSP`);
+
   // 4. generateBundle end-to-end with synthetic temp repo & Rollup context!
   await withTempDir('pbt-sbp-', async repo => {
     await writeTree(repo, {
@@ -909,6 +928,29 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     assert.equal(emittedPolicy.releaseAcceptance, false, `${tag}: emitted content-policy releaseAcceptance false`);
     assert.equal(typeof cleanEmit['_headers'], 'string', `${tag}: emitted _headers`);
 
+    // Non-worker document builds for localnet and solanaLocalnet emit profile-specific _headers & content-policy.json (kills hardcoding offlinePolicy('header')).
+    const locDocRelay = 'ws://127.0.0.1:7777';
+    const locDocEmit = await runBundle(
+      staticBuildPlugin(repo, 'meta', false, { relayOrigin: locDocRelay }),
+      [join(repo, 'apps/web/src/main.tsx')],
+      { 'assets/app.js': { type: 'chunk', code: 'export const x = 1;' } },
+    );
+    const expectedLocHdr = buildLocalnetContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'header', relayOrigin: locDocRelay });
+    const locHdrCsp = /^\s*Content-Security-Policy: (.*)$/m.exec(locDocEmit['_headers'])?.[1];
+    assert.equal(locHdrCsp, expectedLocHdr.headers['Content-Security-Policy'], `${tag}: localnet document _headers carries exact localnet CSP`);
+    assert.deepEqual(JSON.parse(locDocEmit['content-policy.json']).manifest.connectOrigins, [locDocRelay], `${tag}: localnet document content-policy pins relayOrigin`);
+
+    const solDocRpc = 'http://127.0.0.1:8899';
+    const solDocEmit = await runBundle(
+      staticBuildPlugin(repo, 'meta', false, null, { rpcOrigin: solDocRpc }),
+      [join(repo, 'apps/web/src/main.tsx')],
+      { 'assets/app.js': { type: 'chunk', code: 'export const x = 1;' } },
+    );
+    const expectedSolHdr = buildSolanaLocalnetContentPolicy({ version: 1, releaseId: 'local-development', delivery: 'header', rpcOrigin: solDocRpc });
+    const solHdrCsp = /^\s*Content-Security-Policy: (.*)$/m.exec(solDocEmit['_headers'])?.[1];
+    assert.equal(solHdrCsp, expectedSolHdr.headers['Content-Security-Policy'], `${tag}: solana document _headers carries exact solana CSP`);
+    assert.deepEqual(JSON.parse(solDocEmit['content-policy.json']).manifest.connectOrigins, [solDocRpc], `${tag}: solana document content-policy pins rpcOrigin`);
+
     // QR decoder worker happy path in default profile emits qr-graph-worker.json!
     const qrEmit = await runBundle(
       staticBuildPlugin(repo, 'meta', true),
@@ -927,6 +969,27 @@ test('PBT: static-build-plugin module admission across profiles, policyMarkup, H
     assert.equal(qrGraph.scope, 'public-qr-decoder', `${tag}: QR worker emits public-qr-decoder graph`);
     assert.equal(qrGraph.asset.path, 'assets/decode.worker-ok1.js', `${tag}: QR worker graph binds emitted asset path`);
     assert.equal(qrGraph.modules.length, 4, `${tag}: QR worker graph binds all 4 modules`);
+
+    // QR decoder STILL runs inspectApplicationSource on node_modules/jsqr/dist/jsQR.js (before qrDecoderGraph pin check)!
+    await writeFile(join(repo, 'node_modules/jsqr/dist/jsQR.js'), 'export const bad = el => { el.innerHTML = "x"; };\n');
+    await assert.rejects(
+      () => runBundle(
+        staticBuildPlugin(repo, 'meta', true),
+        QR_DECODER_MODULES.map(rel => join(repo, rel)),
+        {
+          'assets/decode.worker-ok1.js': {
+            type: 'chunk',
+            isEntry: true,
+            fileName: 'assets/decode.worker-ok1.js',
+            facadeModuleId: join(repo, QR_DECODER_ENTRY),
+            code: 'export const ok = 1;',
+          },
+        },
+      ),
+      /^Error: SOURCE_POLICY: node_modules\/jsqr\/dist\/jsQR\.js$/,
+      `${tag}: QR decoder enforces inspectApplicationSource on node_modules/jsqr`,
+    );
+    await writeFile(join(repo, 'node_modules/jsqr/dist/jsQR.js'), JSQR_DIST_BYTES);
 
     // Localnet allows new WebSocket ONLY in pool.ts; Solana localnet worker allows fetch ONLY in rpc.ts (worker=true).
     const locEmit = await runBundle(
@@ -1211,6 +1274,11 @@ test('PBT: build.mjs scanBuild profile isolation, single-signal contamination re
     await assert.rejects(() => scanBuild(locBadMeta, { localnet: { relayOrigin } }), /^Error: LOCALNET_POLICY_MISMATCH$/, `${tag}: localnet bad document meta CSP refused`);
     const locNoLic = await mkDir('localnet-nolic', { ...locFiles, 'third-party-licenses.json': validLicensesJson() });
     await assert.rejects(() => scanBuild(locNoLic, { localnet: { relayOrigin } }), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: localnet missing @noble license refused`);
+    const locNoRoot = await mkDir('localnet-noroot', {
+      ...locFiles,
+      'core-graph-document.json': JSON.stringify({ version: 1, scope: 'document', modules: [{ path: 'apps/web/src/main.tsx', sha256: 'a'.repeat(64) }] }, null, 2) + '\n',
+    });
+    await assert.rejects(() => scanBuild(locNoRoot, { localnet: { relayOrigin } }), /^Error: LOCALNET_DATA_MISSING$/, `${tag}: localnet missing LocalnetRoot.tsx graph entry refused`);
 
     const rpcOrigin = 'http://127.0.0.1:8899';
     const solFiles = makeMinimalBuildFiles({
@@ -1228,18 +1296,42 @@ test('PBT: build.mjs scanBuild profile isolation, single-signal contamination re
     const solDir = await mkDir('solana-ok', solFiles);
     const solRes = await scanBuild(solDir, { solanaLocalnet: { rpcOrigin } });
     assert.deepEqual(solRes.solanaLocalnet, { rpcOrigin, testFundsOnly: true, connectOrigins: [rpcOrigin] }, `${tag}: solana-localnet scan passes`);
+    // Isolated single-signal Solana contamination in default build: graph module alone, marker alone, policy profile alone!
     const solLeakOnly = await mkDir('solana-leak-only', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'apps/web/src/solana-localnet/SolanaLocalnetRoot.tsx', sha256: randHex(rng, 32) }],
     }));
     await assert.rejects(() => scanBuild(solLeakOnly), /^Error: SOLANA_DATA_IN_NON_SOLANA_BUILD$/, `${tag}: solana module without @noble triggers SOLANA_DATA_IN_NON_SOLANA_BUILD`);
+    const solMarkerOnly = await mkDir('solana-marker-only', makeMinimalBuildFiles({ extraJs: `export const m = '${SOLANA_LOCALNET_MARKERS[0]}';\n` }));
+    await assert.rejects(() => scanBuild(solMarkerOnly), /^Error: SOLANA_DATA_IN_NON_SOLANA_BUILD$/, `${tag}: solana marker alone triggers SOLANA_DATA_IN_NON_SOLANA_BUILD`);
+    const solPolOnlyFiles = makeMinimalBuildFiles();
+    const parsedSolPol = JSON.parse(solPolOnlyFiles['content-policy.json']);
+    parsedSolPol.manifest.profile = 'solana-localnet';
+    solPolOnlyFiles['content-policy.json'] = JSON.stringify(parsedSolPol);
+    const solPolOnly = await mkDir('solana-pol-only', solPolOnlyFiles);
+    await assert.rejects(() => scanBuild(solPolOnly), /^Error: SOLANA_DATA_IN_NON_SOLANA_BUILD$/, `${tag}: solana content-policy profile alone triggers SOLANA_DATA_IN_NON_SOLANA_BUILD`);
+
     const solRel1 = await mkDir('solana-rel1', { ...solFiles, 'assets/app.js': `export const cfg = { ReleaseEnabled: 1, fmt: '${SOLANA_LOCALNET_MARKERS[0]}', banner: '${SOLANA_LOCALNET_MARKERS[1]}' };\n` });
     await assert.rejects(() => scanBuild(solRel1, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_RELEASE_ENABLED$/, `${tag}: solana ReleaseEnabled=1 refused`);
+    const solNoStated = await mkDir('solana-nostated', { ...solFiles, 'assets/app.js': `export const cfg = { fmt: '${SOLANA_LOCALNET_MARKERS[0]}', banner: '${SOLANA_LOCALNET_MARKERS[1]}' };\n` });
+    await assert.rejects(() => scanBuild(solNoStated, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_RELEASE_ENABLED$/, `${tag}: solana missing ReleaseEnabled statement refused`);
+    const solNoRpc = await mkDir('solana-norpc', {
+      ...solFiles,
+      'core-graph-worker.json': JSON.stringify({
+        version: 1,
+        scope: 'native-worker',
+        modules: [
+          { path: 'apps/web/src/workers/vault.worker.ts', sha256: 'b'.repeat(64) },
+          { path: 'node_modules/@noble/hashes/sha2.js', sha256: randHex(rng, 32) },
+        ],
+      }, null, 2) + '\n',
+    });
+    await assert.rejects(() => scanBuild(solNoRpc, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_DATA_MISSING$/, `${tag}: solana missing rpc.ts graph entry refused`);
     const solBadPol = await mkDir('solana-badpol', { ...solFiles, '_headers': '/*\n  Content-Security-Policy: default-src *\n' });
     await assert.rejects(() => scanBuild(solBadPol, { solanaLocalnet: { rpcOrigin } }), /^Error: SOLANA_LOCALNET_POLICY_MISMATCH$/, `${tag}: solana bad CSP header refused`);
     const solNoLic = await mkDir('solana-nolic', { ...solFiles, 'third-party-licenses.json': validLicensesJson() });
     await assert.rejects(() => scanBuild(solNoLic, { solanaLocalnet: { rpcOrigin } }), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: solana missing @noble license refused`);
 
-    // 4. Core scanBuild checks: inspectArtifactFiles, worker count (0 and 2), core licenses, QR artifact check, symlinks, profile exclusivity.
+    // 4. Core scanBuild checks: inspectArtifactFiles, worker count (0 and 2), core licenses, CORE_GRAPH_MISSING, QR artifact check, symlinks, profile exclusivity.
     await assert.rejects(() => scanBuild(defDir, { localnet: { relayOrigin }, syntheticDemo: true }), /^Error: LOCALNET_PROFILE_EXCLUSIVE$/, `${tag}: localnet+demo refused`);
     await assert.rejects(() => scanBuild(defDir, { solanaLocalnet: { rpcOrigin }, testnet: true }), /^Error: LOCALNET_PROFILE_EXCLUSIVE$/, `${tag}: solana+testnet refused`);
     const symDir = await mkDir('sym-dir', makeMinimalBuildFiles());
@@ -1264,6 +1356,11 @@ test('PBT: build.mjs scanBuild profile isolation, single-signal contamination re
     const missingCoreLicDir = await mkDir('no-react-lic', { ...makeMinimalBuildFiles(), 'third-party-licenses.json': '[]\n' });
     await assert.rejects(() => scanBuild(missingCoreLicDir), /^Error: LICENSE_ATTRIBUTION_MISSING$/, `${tag}: missing react/react-dom/scheduler MIT licenses refused`);
 
+    const noDocGraph = makeMinimalBuildFiles();
+    delete noDocGraph['core-graph-document.json'];
+    const noDocGraphDir = await mkDir('no-doc-graph', noDocGraph);
+    await assert.rejects(() => scanBuild(noDocGraphDir), /^Error: CORE_GRAPH_MISSING$/, `${tag}: missing core-graph-document.json refused`);
+
     const qrMissingDir = await mkDir('qr-missing', makeMinimalBuildFiles({
       extraDocModules: [{ path: 'apps/web/src/ui/QrPanel.tsx', sha256: randHex(rng, 32) }],
     }));
@@ -1274,7 +1371,7 @@ test('PBT: build.mjs scanBuild profile isolation, single-signal contamination re
     }));
     await assert.rejects(() => scanBuild(nonCanonDisc), /^Error: NON_CORE_MODULE$/, `${tag}: noncanonical wallet discovery path refused`);
 
-    // 5. buildWeb fail-closed pre-build guards + CLI localnet & solana-localnet refusals (zero Vite build executed!).
+    // 5. buildWeb fail-closed pre-build guards (incl. localOutputDirectory ordinary-dist & symlink refusal) + CLI refusals (zero Vite build executed!).
     await assert.rejects(() => buildWeb({ delivery: 'production' }), /^Error: UNSUPPORTED_BUILD_PROFILE$/, `${tag}: unsupported delivery refused`);
     await assert.rejects(() => buildWeb({ delivery: 'meta', localnet: {} }), /^Error: LOCALNET_PROFILE_ONLY$/, `${tag}: localnet option on meta refused`);
     await assert.rejects(() => buildWeb({ delivery: 'localnet' }), /^Error: LOCALNET_CONFIG_REQUIRED$/, `${tag}: localnet without config refused`);
@@ -1284,6 +1381,25 @@ test('PBT: build.mjs scanBuild profile isolation, single-signal contamination re
     await assert.rejects(() => buildWeb({ delivery: 'testnet', trustRoot: base, testOnlyLocalProof: { pinnedKeyId: 'a'.repeat(64) } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: testOnlyLocalProof without outDir refused`);
     await assert.rejects(() => buildWeb({ delivery: 'testnet', outDir: join(base, 'o'), testOnlyLocalProof: { pinnedKeyId: 'a'.repeat(64) } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: testOnlyLocalProof without trustRoot refused`);
     await assert.rejects(() => buildWeb({ delivery: 'testnet', outDir: join(base, 'o'), trustRoot: base, testOnlyLocalProof: { pinnedKeyId: 'bad' } }), /^Error: TESTNET_LOCAL_PROOF_INVALID$/, `${tag}: bad testOnlyLocalProof keyId refused`);
+
+    // Valid localnet config reaches localOutputDirectory() before Vite and refuses missing/ordinary/symlinked dist paths!
+    const localReg = fixtureRegistry();
+    localReg.networks[0].id = 'local-evm';
+    localReg.networks[0].chainIdentity = '31337';
+    localReg.networks[0].environment = 'local';
+    localReg.networks[0].endpoints = [{ id: 'local-rpc', url: 'http://127.0.0.1:8545/' }];
+    const localRegJson = JSON.stringify(localReg);
+    const validLocalnetOption = {
+      registryJson: localRegJson,
+      registrySha256: sha256Hex(localRegJson),
+      escrowLayouts: { [localReg.networks[0].deployments[0].runtime.keccak256]: 'canonical-get-trade-v1' },
+      relayUrl: `${relayOrigin}/`,
+    };
+    await assert.rejects(() => buildWeb({ delivery: 'localnet', localnet: validLocalnetOption }), /^Error: LOCALNET_OUTPUT_DIR_REQUIRED$/, `${tag}: localnet missing outDir refused pre-Vite`);
+    await assert.rejects(() => buildWeb({ delivery: 'localnet', outDir: resolve(ROOT, 'apps/web/dist'), localnet: validLocalnetOption }), /^Error: LOCALNET_OUTPUT_DIR$/, `${tag}: localnet ordinary apps/web/dist refused pre-Vite`);
+    const linkToWeb = join(base, 'link-to-web');
+    await symlink(resolve(ROOT, 'apps/web'), linkToWeb);
+    await assert.rejects(() => buildWeb({ delivery: 'localnet', outDir: join(linkToWeb, 'dist-demo'), localnet: validLocalnetOption }), /^Error: LOCALNET_OUTPUT_DIR$/, `${tag}: localnet symlink resolving into apps/web/dist-demo refused pre-Vite`);
 
     const cliLoc = spawnSync(process.execPath, [resolve(ROOT, 'apps/web/scripts/build.mjs'), 'localnet'], { cwd: ROOT, encoding: 'utf8', timeout: 15000 });
     assert.equal(cliLoc.status, 1, `${tag}: CLI localnet exits 1`);
@@ -1634,12 +1750,19 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
       [`packages/${optTarget}/index.ts`]: 'export const opt = 1;\n',
       'apps/web/src/localnet/root.ts': 'export const lr = 1;\n',
       'apps/web/src/solana-localnet/root.ts': 'export const sr = 1;\n',
-      'apps/web/src/glob-bad.ts': 'export const glob = import.meta.glob("./*.ts");\n',
+      'apps/web/src/glob-bad.ts': `export const glob = import.meta.glob("../../../packages/${optTarget}/*.ts");\n`,
       'apps/web/src/req-bad.ts': 'export const reqs = [require("node:crypto"), require.resolve("node:fs")];\n',
+      'apps/web/src/worker-bad.ts': [
+        'export const urlMod = new URL("../../../packages/other/src/priv.ts", import.meta.url);',
+        'export const directWorker = new Worker("../../../outside-script.ts");',
+      ].join('\n'),
+      'apps/web/src/type-bad.ts': 'export type BadType = import("../../../packages/other/src/priv.ts").P;\n',
+      'apps/web/src/ext-src-bad.ts': 'import internal from "third-party-lib/src/internal"; export const v = internal;\n',
       'apps/web/src/styles.css': [
         '@import "https://example.invalid/a.css";',
         'body { background: url(../../../../outside.png); }',
         `div { background: url(../../../packages/${optTarget}/x.png); }`,
+        '@\\69 mport "fallback.css";',
       ].join('\n'),
       'apps/web/src/main.tsx': [
         'import path from "node:path";',
@@ -1656,8 +1779,11 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
         'import queryBad from "./localnet/root.ts?raw";',
         'import { glob } from "./glob-bad.ts";',
         'import { reqs } from "./req-bad.ts";',
+        'import { urlMod, directWorker } from "./worker-bad.ts";',
+        'import type { BadType } from "./type-bad.ts";',
+        'import { v as extSrc } from "./ext-src-bad.ts";',
         'const dyn = x => import(x);',
-        'export const all = [path, pFav, locFac, solFac, locStatic, solStatic, pkgPriv, optMod, appOutside, extUrl, escaped, queryBad, glob, reqs, dyn];',
+        'export const all = [path, pFav, locFac, solFac, locStatic, solStatic, pkgPriv, optMod, appOutside, extUrl, escaped, queryBad, glob, reqs, urlMod, directWorker, extSrc, dyn] as unknown as BadType;',
       ].join('\n'),
       'outside-script.ts': 'export const o = 1;\n',
     });
@@ -1682,14 +1808,20 @@ test('PBT: optional-packages obfuscation detection, resolveLocalModule cross-pla
       'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|ethereum',
       'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|globalThis.solana',
       'packages/domain/src/bad.ts|CORE_PROVIDER_GLOBAL|globalThis[ethereum]',
-      // apps/web/src/styles.css (verifies scanCssImports independently of TS AST)
+      // apps/web/src/styles.css (verifies scanCssImports + fallback @\ line scan independently of TS AST)
       'apps/web/src/styles.css|EXTERNAL_URL_IMPORT|https://example.invalid/a.css',
       'apps/web/src/styles.css|IMPORT_PATH_ESCAPE|../../../../outside.png',
       `apps/web/src/styles.css|CORE_GRAPH_FORBIDDEN_MODULE|packages/${optTarget}/x.png`,
-      // apps/web/src/glob-bad.ts & apps/web/src/req-bad.ts (isolated import.meta.glob and require/require.resolve!)
+      'apps/web/src/styles.css|APP_IMPORT_OUTSIDE_BOUNDARY|@\\69 mport "fallback.css";',
+      // Isolated AST extractors: import.meta.glob (call + pattern literal), require/require.resolve, new URL/Worker, import() type, external /src/ subpath
       'apps/web/src/glob-bad.ts|NON_LITERAL_IMPORT|cannot resolve statically',
+      `apps/web/src/glob-bad.ts|APP_PACKAGE_PRIVATE_IMPORT|../../../packages/${optTarget}/*.ts`,
       'apps/web/src/req-bad.ts|CORE_NODE_IMPORT|node:crypto',
       'apps/web/src/req-bad.ts|CORE_NODE_IMPORT|node:fs',
+      'apps/web/src/worker-bad.ts|APP_PACKAGE_PRIVATE_IMPORT|../../../packages/other/src/priv.ts',
+      'apps/web/src/worker-bad.ts|APP_IMPORT_OUTSIDE_BOUNDARY|../../../outside-script.ts',
+      'apps/web/src/type-bad.ts|APP_PACKAGE_PRIVATE_IMPORT|../../../packages/other/src/priv.ts',
+      'apps/web/src/ext-src-bad.ts|APP_PACKAGE_PRIVATE_IMPORT|third-party-lib/src/internal',
       // apps/web/src/main.tsx (app node builtin, personalization, EVM+Solana facades & static imports, outside boundary, unsafe syntax, entry-graph walk)
       'apps/web/src/main.tsx|CORE_NODE_IMPORT|node:path',
       'apps/web/src/main.tsx|PERSONALIZATION_OUTSIDE_VAULT_WORKER|../../../packages/personalization/favorites.ts',
