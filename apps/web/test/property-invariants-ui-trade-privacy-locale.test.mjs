@@ -860,8 +860,9 @@ test('PBT: trade-terms-display exact BigInt formatters, deadline decomposition, 
       ? BigInt(randInt(rng, 0, Number(U64_MAX - base)))
       : (i % 5 === 1 ? (1n << 55n) + BigInt(randInt(rng, 1, 100_000)) : BigInt(randInt(rng, 0, 10_000_000)));
     const target = base + delta;
+    const extra = BigInt(randInt(rng, 0, 5000));
     const now = i % 3 === 0
-      ? (target + BigInt(randInt(rng, 0, 5000)) <= U64_MAX ? target + BigInt(randInt(rng, 0, 5000)) : U64_MAX)
+      ? (target + extra <= U64_MAX ? target + extra : U64_MAX)
       : base;
     const res = describeDeadline(target.toString(), now.toString());
     assert.equal(res.ok, true, `${tag}: iter=${i} describeDeadline ok`);
