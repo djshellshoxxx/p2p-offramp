@@ -1,80 +1,169 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  EXTENSION_LIMITS,
-  createExtensionRegistry,
   parseExtensionManifest,
+  createExtensionRegistry,
+  EXTENSION_LIMITS,
 } from '../index.ts';
 import { encodeBase64url } from '../../schemas/index.ts';
 
-function createPrng(seed) {
-  let state = seed >>> 0;
-  const nextU32 = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return (t ^ (t >>> 14)) >>> 0;
-  };
-  const nextInt = (min, max) => min + (nextU32() % (max - min + 1));
-  const pick = list => list[nextU32() % list.length];
-  const bytes = len => {
-    const out = new Uint8Array(len);
-    for (let i = 0; i < len; i++) out[i] = nextU32() & 0xff;
-    return out;
-  };
-  const hex = byteLen => Array.from(bytes(byteLen), b => b.toString(16).padStart(2, '0')).join('');
-  const shuffle = items => {
-    const copy = [...items];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = nextInt(0, i);
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    return copy;
-  };
-  return { nextU32, nextInt, pick, bytes, hex, shuffle };
+const utf8 = new TextEncoder();
+
+function makeIntentId(index) {
+  const bytes = new Uint8Array(32);
+  bytes[0] = (index >>> 24) & 0xff;
+  bytes[1] = (index >>> 16) & 0xff;
+  bytes[2] = (index >>> 8) & 0xff;
+  bytes[3] = index & 0xff;
+  return encodeBase64url(bytes);
 }
 
-function assertDeepFrozen(value, ctx, seen = new Set()) {
-  if (value === null || typeof value !== 'object' || seen.has(value)) return;
+function createPrng(seed) {
+  let state = seed >>> 0;
+  return {
+    nextU32() {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0);
+    },
+    nextInt(min, max) {
+      return min + (this.nextU32() % (max - min + 1));
+    },
+    pick(arr) {
+      return arr[this.nextU32() % arr.length];
+    },
+    shuffle(arr) {
+      const out = [...arr];
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = this.nextU32() % (i + 1);
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    },
+    hex(bytes) {
+      let out = '';
+      for (let i = 0; i < bytes; i++) out += this.nextInt(0, 255).toString(16).padStart(2, '0');
+      return out;
+    },
+    id(minLen = 1, maxLen = 24) {
+      const alpha = 'abcdefghijklmnopqrstuvwxyz0123456789-';
+      const len = this.nextInt(minLen, maxLen);
+      let out = '';
+      for (let i = 0; i < len; i++) out += alpha[this.nextU32() % alpha.length];
+      return out;
+    },
+    cap(minLen = 1, maxLen = 24) {
+      const first = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      const rest = 'abcdefghijklmnopqrstuvwxyz0123456789._:-';
+      const len = this.nextInt(minLen, maxLen);
+      let out = first[this.nextU32() % first.length];
+      for (let i = 1; i < len; i++) out += rest[this.nextU32() % rest.length];
+      return out;
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function assertDeepFrozen(value, tag, seen = new WeakSet()) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return;
+  if (seen.has(value)) return;
   seen.add(value);
-  assert.equal(Object.isFrozen(value), true, `${ctx}: expected frozen`);
+  assert.equal(Object.isFrozen(value), true, `${tag}: expected frozen object`);
   for (const key of Reflect.ownKeys(value)) {
-    assertDeepFrozen(value[key], `${ctx}.${String(key)}`, seen);
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && 'value' in desc) assertDeepFrozen(desc.value, tag, seen);
   }
 }
 
+function assertRefusal(res, expectedCode, tag, requireOuterFrozen = true) {
+  assert.equal(res.ok, false, `${tag}: expected refusal`);
+  assert.equal(res.error.code, expectedCode, `${tag}: expected code ${expectedCode}, got ${res.error.code}`);
+  assert.equal(res.error.retryable, false, `${tag}: refusal must be non-retryable`);
+  if (requireOuterFrozen) assertDeepFrozen(res, tag);
+  else assertDeepFrozen(res.error, tag);
+}
+
 function makeManifest(rng, overrides = {}) {
-  const capCount = rng.nextInt(0, 5);
-  const caps = Array.from({ length: capCount }, (_, k) => `cap.${rng.nextInt(0, 99)}.v${k}`);
-  const uniqueCaps = [...new Set(caps)];
-  const hashCount = rng.nextInt(0, 4);
-  const hashes = Array.from({ length: hashCount }, () => rng.hex(32));
+  const capCount = rng.nextInt(0, 6);
+  const caps = [];
+  while (caps.length < capCount) {
+    const c = rng.cap(3, 18);
+    if (!caps.includes(c)) caps.push(c);
+  }
+  const hashCount = rng.nextInt(0, 6);
+  const hashes = [];
+  while (hashes.length < hashCount) {
+    const h = rng.hex(32);
+    if (!hashes.includes(h)) hashes.push(h);
+  }
   return {
     format: 'p2p-offramp-extension',
     version: 1,
-    id: `ext-${rng.nextInt(1, 9999)}`,
-    protocolVersion: rng.nextInt(1, 65_535),
+    id: rng.id(3, 20),
+    protocolVersion: rng.nextInt(1, 65535),
     coreApiVersion: 1,
-    capabilities: uniqueCaps,
-    schemaHashes: [...new Set(hashes)],
+    capabilities: caps,
+    schemaHashes: hashes,
     ...overrides,
   };
 }
 
-function makeTradeBinding(rng) {
-  return {
-    chain: rng.pick(['evm', 'solana']),
-    networkId: `net-${rng.nextInt(1, 5)}`,
-    deploymentId: `dep-${rng.nextInt(1, 5)}`,
+function makeTradeBinding(rng, overrides = {}) {
+  const chain = rng.pick(['evm', 'solana']);
+  return Object.freeze({
+    chain,
+    networkId: chain === 'evm' ? 'eip155:31337' : 'solana:localnet',
+    deploymentId: chain === 'evm' ? `evm-escrow-${rng.hex(4)}` : `sol-escrow-${rng.hex(4)}`,
     tradeId: rng.hex(32),
+    ...overrides,
+  });
+}
+
+function makeChainObservation(rng, binding, overrides = {}) {
+  return {
+    binding: { ...binding },
+    generation: rng.nextInt(0, 10),
+    requestSequence: rng.nextInt(0, 100),
+    anchor: { height: String(rng.nextInt(0, 1_000_000)), hash: rng.hex(32) },
+    state: rng.pick(['absent', 'funded', 'released', 'refunded']),
+    finality: rng.pick(['pending', 'confirmed', 'finalized']),
+    observedAt: rng.nextInt(1_700_000_000, 1_800_000_000),
+    ...overrides,
   };
 }
 
-test('PBT: parseExtensionManifest canonicalization, permutation invariance, exact limits, and hostile reflection', () => {
-  const seed = 0xe7100001;
-  const rng = createPrng(seed);
-  let getterHits = 0;
+function makeRandomProposal(rng, depth = 0) {
+  if (depth >= 3) {
+    const leafType = rng.nextInt(0, 3);
+    if (leafType === 0) return null;
+    if (leafType === 1) return rng.nextInt(0, 1) === 1;
+    if (leafType === 2) return rng.nextInt(-10_000, 10_000);
+    return rng.id(1, 16);
+  }
+  const kind = rng.nextInt(0, 4);
+  if (kind <= 1) {
+    const len = rng.nextInt(0, 3);
+    return Array.from({ length: len }, () => makeRandomProposal(rng, depth + 1));
+  }
+  const obj = {};
+  const keys = rng.nextInt(0, 3);
+  for (let i = 0; i < keys; i++) {
+    obj[`k${i}_${rng.id(1, 6)}`] = makeRandomProposal(rng, depth + 1);
+  }
+  return obj;
+}
 
+test('PBT: parseExtensionManifest canonicalization, permutation invariance, frozen idempotence, exact limits, and hostile reflection', () => {
+  const seed = 0xe7010001;
+  const rng = createPrng(seed);
+
+  // 1. 120 randomized manifests: sorting canonicalization, permutation invariance, direct frozen idempotence, input detachment
   for (let i = 0; i < 120; i++) {
     const tag = `seed=0x${seed.toString(16)} tag=manifest-${i}`;
     const raw = makeManifest(rng);
@@ -82,336 +171,546 @@ test('PBT: parseExtensionManifest canonicalization, permutation invariance, exac
     assert.equal(parsed.ok, true, `${tag}: valid manifest parses`);
     assertDeepFrozen(parsed, tag);
 
-    // Permutation invariance + idempotence on capabilities & schemaHashes
+    const expectedCaps = [...raw.capabilities].sort();
+    const expectedHashes = [...raw.schemaHashes].sort();
+    assert.deepEqual(parsed.value.capabilities, expectedCaps, `${tag}: capabilities sorted lexicographically`);
+    assert.deepEqual(parsed.value.schemaHashes, expectedHashes, `${tag}: schemaHashes sorted lexicographically`);
+
+    // Direct frozen-object idempotence (L3)
+    const reparsed = parseExtensionManifest(parsed.value);
+    assert.equal(reparsed.ok, true, `${tag}: direct frozen reparse succeeds`);
+    assert.deepEqual(reparsed.value, parsed.value, `${tag}: direct frozen idempotence`);
+
+    // Permutation invariance
     const permuted = {
       ...raw,
       capabilities: rng.shuffle(raw.capabilities),
       schemaHashes: rng.shuffle(raw.schemaHashes),
     };
-    const parsedPerm = parseExtensionManifest(permuted);
-    assert.equal(parsedPerm.ok, true, `${tag}: permuted parses`);
-    assert.deepEqual(parsedPerm.value, parsed.value, `${tag}: permutation invariance`);
-    const parsedIdem = parseExtensionManifest({ ...parsed.value, capabilities: [...parsed.value.capabilities], schemaHashes: [...parsed.value.schemaHashes] });
-    assert.equal(parsedIdem.ok, true, `${tag}: idempotence parses`);
-    assert.deepEqual(parsedIdem.value, parsed.value, `${tag}: idempotence`);
+    const pPerm = parseExtensionManifest(permuted);
+    assert.equal(pPerm.ok, true, `${tag}: permuted manifest parses`);
+    assert.deepEqual(pPerm.value, parsed.value, `${tag}: permutation invariant output`);
 
-    // Strictly ascending default sort order
-    for (let k = 1; k < parsed.value.capabilities.length; k++) {
-      assert.equal(parsed.value.capabilities[k - 1] < parsed.value.capabilities[k], true, `${tag}: sorted capabilities`);
-    }
-    for (let k = 1; k < parsed.value.schemaHashes.length; k++) {
-      assert.equal(parsed.value.schemaHashes[k - 1] < parsed.value.schemaHashes[k], true, `${tag}: sorted schemaHashes`);
-    }
-
-    // Duplicate capability or schemaHash refused
-    if (raw.capabilities.length > 0) {
-      const dupCap = parseExtensionManifest({ ...raw, capabilities: [...raw.capabilities, raw.capabilities[0]] });
-      assert.equal(dupCap.ok, false, `${tag}: duplicate capability refuses`);
-      assert.equal(dupCap.error.code, 'INVALID_INPUT', `${tag}: duplicate capability code`);
-    }
-    if (raw.schemaHashes.length > 0) {
-      const dupHash = parseExtensionManifest({ ...raw, schemaHashes: [...raw.schemaHashes, raw.schemaHashes[0]] });
-      assert.equal(dupHash.ok, false, `${tag}: duplicate schemaHash refuses`);
-      assert.equal(dupHash.error.code, 'INVALID_INPUT', `${tag}: duplicate schemaHash code`);
-    }
-
-    // Hostile getter trap -> INVALID_INPUT, 0 getter hits
-    const trapped = { ...raw };
-    Object.defineProperty(trapped, 'id', {
-      enumerable: true,
-      get() {
-        getterHits++;
-        return raw.id;
-      },
-    });
-    const trappedRes = parseExtensionManifest(trapped);
-    assert.equal(trappedRes.ok, false, `${tag}: getter trap refuses`);
-    assert.equal(trappedRes.error.code, 'INVALID_INPUT', `${tag}: getter trap code`);
+    // Input detachment
+    raw.capabilities.push('mutated-after-parse');
+    assert.deepEqual(parsed.value.capabilities, expectedCaps, `${tag}: output detached from caller array`);
   }
-  assert.equal(getterHits, 0, `seed=0x${seed.toString(16)} tag=manifest-getter-hits`);
 
-  // Exact ceiling tests: capabilities 16 vs 17, schemaHashes 16 vs 17, protocolVersion 1..65535, version/coreApiVersion
-  const base = makeManifest(rng, { capabilities: [], schemaHashes: [] });
-  const caps16 = Array.from({ length: EXTENSION_LIMITS.capabilities }, (_, k) => `cap-${k}`);
+  // 2. Null-prototype valid manifest passes
+  const nullProtoManifest = Object.assign(Object.create(null), makeManifest(rng));
+  const nullProtoParsed = parseExtensionManifest(nullProtoManifest);
+  assert.equal(nullProtoParsed.ok, true, `seed=0x${seed.toString(16)} tag=manifest-null-proto-ok`);
+
+  // 3. Exact boundaries: capabilities/schemaHashes 16 vs 17, id/capability 64 vs 65, protocolVersion 1/65535 vs 0/65536/1.5/NaN
+  const caps16 = Array.from({ length: EXTENSION_LIMITS.capabilities }, (_, k) => `cap-${String(k).padStart(2, '0')}`);
   const hashes16 = Array.from({ length: EXTENSION_LIMITS.schemaHashes }, (_, k) => k.toString(16).padStart(64, '0'));
-  assert.equal(parseExtensionManifest({ ...base, capabilities: caps16, schemaHashes: hashes16 }).ok, true, `seed=0x${seed.toString(16)} tag=manifest-exact-16`);
-  const cap17 = parseExtensionManifest({ ...base, capabilities: [...caps16, 'cap-over'] });
-  assert.equal(cap17.ok, false, `seed=0x${seed.toString(16)} tag=manifest-cap-17`);
-  assert.equal(cap17.error.code, 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=manifest-cap-17-code`);
-  const hash17 = parseExtensionManifest({ ...base, schemaHashes: [...hashes16, 'ff'.repeat(32)] });
-  assert.equal(hash17.ok, false, `seed=0x${seed.toString(16)} tag=manifest-hash-17`);
-  assert.equal(hash17.error.code, 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=manifest-hash-17-code`);
+  assert.equal(parseExtensionManifest(makeManifest(rng, { capabilities: caps16, schemaHashes: hashes16, id: 'a'.repeat(64), protocolVersion: 1 })).ok, true, `seed=0x${seed.toString(16)} tag=manifest-exact-max-min-ver`);
+  assert.equal(parseExtensionManifest(makeManifest(rng, { capabilities: [`a${'b'.repeat(63)}`], protocolVersion: 65535 })).ok, true, `seed=0x${seed.toString(16)} tag=manifest-exact-cap64-max-ver`);
 
-  for (const [label, mut, code] of [
-    ['ver-2', { version: 2 }, 'UNSUPPORTED_VERSION'],
-    ['api-2', { coreApiVersion: 2 }, 'UNSUPPORTED_VERSION'],
-    ['proto-0', { protocolVersion: 0 }, 'INVALID_INPUT'],
-    ['proto-over', { protocolVersion: 65_536 }, 'INVALID_INPUT'],
-    ['upper-id', { id: 'Ext-Upper' }, 'INVALID_INPUT'],
-    ['upper-hash', { schemaHashes: ['AA'.repeat(32)] }, 'INVALID_INPUT'],
+  assertRefusal(parseExtensionManifest(makeManifest(rng, { capabilities: [...caps16, 'cap-over'] })), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=manifest-caps-17`);
+  assertRefusal(parseExtensionManifest(makeManifest(rng, { schemaHashes: [...hashes16, 'f'.repeat(64)] })), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=manifest-hashes-17`);
+  assertRefusal(parseExtensionManifest(makeManifest(rng, { version: 2 })), 'UNSUPPORTED_VERSION', `seed=0x${seed.toString(16)} tag=manifest-v2`);
+  assertRefusal(parseExtensionManifest(makeManifest(rng, { coreApiVersion: 2 })), 'UNSUPPORTED_VERSION', `seed=0x${seed.toString(16)} tag=manifest-coreapi-2`);
+
+  for (const [label, mut] of [
+    ['id-65', { id: 'a'.repeat(65) }],
+    ['id-upper', { id: 'BadId' }],
+    ['cap-65', { capabilities: [`a${'b'.repeat(64)}`] }],
+    ['cap-dup', { capabilities: ['dup', 'dup'] }],
+    ['hash-dup', { schemaHashes: ['a'.repeat(64), 'a'.repeat(64)] }],
+    ['hash-upper', { schemaHashes: ['A'.repeat(64)] }],
+    ['ver-0', { protocolVersion: 0 }],
+    ['ver-65536', { protocolVersion: 65536 }],
+    ['ver-frac', { protocolVersion: 1.5 }],
+    ['ver-nan', { protocolVersion: Number.NaN }],
+    ['bad-format', { format: 'other-extension' }],
+    ['extra-key', { extra: 1 }],
   ]) {
-    const r = parseExtensionManifest({ ...base, ...mut });
-    assert.equal(r.ok, false, `seed=0x${seed.toString(16)} tag=manifest-bad-${label}`);
-    assert.equal(r.error.code, code, `seed=0x${seed.toString(16)} tag=manifest-bad-code-${label}`);
+    assertRefusal(parseExtensionManifest(makeManifest(rng, mut)), 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=manifest-bad-${label}`);
   }
+
+  // 4. Hostile reflection: getters on object & inside arrays, throwing Proxy, non-plain proto, missing/symbol/__proto__ keys, sparse/decorated arrays (0 getter hits)
+  let getterHits = 0;
+  const base = makeManifest(rng, { capabilities: ['cap-a'], schemaHashes: ['a'.repeat(64)] });
+  const getterObj = Object.defineProperty({ ...base }, 'id', { get() { getterHits++; return 'ext-a'; }, enumerable: true });
+  const getterCapArr = ['cap-a'];
+  Object.defineProperty(getterCapArr, '0', { get() { getterHits++; return 'cap-a'; }, enumerable: true });
+  const sparseArr = new Array(2);
+  sparseArr[0] = 'cap-a';
+  const decoratedArr = ['cap-a'];
+  decoratedArr.extraProp = 'evil';
+  const symObj = { ...base, [Symbol('s')]: 1 };
+  const missingKey = { ...base };
+  delete missingKey.schemaHashes;
+  const protoKeyObj = JSON.parse(JSON.stringify(base).replace(/\}$/, ',"__proto__":{"p":1}}'));
+  const nonPlain = Object.assign(Object.create({ inherited: 1 }), base);
+  const throwingProxy = new Proxy(base, {
+    ownKeys() { throw new Error('SECRET_OWNKEYS'); },
+    get() { throw new Error('SECRET_GET'); },
+  });
+
+  for (const [label, hostile] of [
+    ['getter-obj', getterObj],
+    ['getter-arr', { ...base, capabilities: getterCapArr }],
+    ['sparse-arr', { ...base, capabilities: sparseArr }],
+    ['decorated-arr', { ...base, capabilities: decoratedArr }],
+    ['symbol-key', symObj],
+    ['missing-key', missingKey],
+    ['proto-key', protoKeyObj],
+    ['non-plain', nonPlain],
+    ['throwing-proxy', throwingProxy],
+  ]) {
+    const res = parseExtensionManifest(hostile);
+    assertRefusal(res, 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=manifest-hostile-${label}`);
+    assert.equal(JSON.stringify(res.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=manifest-hostile-${label}-no-leak`);
+  }
+  assert.equal(getterHits, 0, `seed=0x${seed.toString(16)} tag=manifest-getter-zero`);
 });
 
-test('PBT: createExtensionRegistry stateful negotiation, lifecycle, proposal sandboxing, and generation retirement', async () => {
-  const seeds = [0xe7100002, 0xe7100003];
-  let negotiatedOkHits = 0;
-  let versionMismatchHits = 0;
-  let providerMismatchHits = 0;
-  let proposalAcceptedHits = 0;
-  let proposalSchemaRefusedHits = 0;
-  let proposalDepthLimitHits = 0;
-  let proposalBytesLimitHits = 0;
-  let proposalCycleRefusedHits = 0;
-  let readTradeMismatchNullHits = 0;
-  let generationRetiredHits = 0;
-  let getterHits = 0;
+test('PBT: createExtensionRegistry multi-seed negotiation, lifecycle, proposal sandboxing, exact limits, concurrency, and retirement', async () => {
+  const seeds = [0xe7020001, 0xe7020002];
+  const seedsLabel = `seeds=[${seeds.map(s => `0x${s.toString(16)}`).join(',')}]`;
+
+  let negotiateOkHits = 0;
+  let negotiateOrderChecked = 0;
+  let negotiateUnknownProviderHits = 0;
+  let negotiateWrongVersionHits = 0;
+  let negotiateSchemaDriftHits = 0;
+  let negotiateDupIdHits = 0;
+  let proposeOkHits = 0;
+  let proposeLockedInitHits = 0;
+  let proposeUnsupportedNoValidatorHits = 0;
+  let proposeUndeclaredSchemaHits = 0;
+  let proposeExactLimitHits = 0;
+  let proposeIntegrityHits = 0;
+  let readTradeValidChainHits = 0;
+  let readTradeMismatchRefusedHits = 0;
+  let readTradeDetachedHits = 0;
+  let generationRetireHits = 0;
 
   for (const seed of seeds) {
     const rng = createPrng(seed);
-    const allCaps = Array.from({ length: 8 }, (_, k) => `cap.ext.${k}`);
-    const modCount = 6;
-    const manifests = Array.from({ length: modCount }, (_, k) => makeManifest(rng, {
-      id: `mod-${k}`,
-      protocolVersion: k + 1,
-      capabilities: rng.shuffle(allCaps).slice(0, rng.nextInt(1, 3)),
-      schemaHashes: [rng.hex(32), rng.hex(32)],
-    }));
+    const allCaps = Array.from({ length: 12 }, (_, k) => `cap.${k}`);
+    const moduleCount = 5;
+    const manifests = [];
+    for (let i = 0; i < moduleCount; i++) {
+      manifests.push(makeManifest(rng, {
+        id: `ext-${i}-${rng.id(2, 6)}`,
+        protocolVersion: rng.nextInt(1, 50),
+        capabilities: rng.shuffle(allCaps).slice(0, rng.nextInt(1, 4)),
+        schemaHashes: [rng.hex(32), rng.hex(32)],
+      }));
+    }
 
-    // Registration validation: unregistered cap -> UNSUPPORTED_PROVIDER; dup instance or dup (id,version) -> CONFLICT
-    const unregCapRes = createExtensionRegistry({
-      registeredCapabilities: [],
-      entries: [{ instance: { manifest: manifests[0], async initialize() { return { ok: true, value: undefined }; }, async dispose() {} } }],
-    });
-    assert.equal(unregCapRes.ok, false, `seed=0x${seed.toString(16)} tag=reg-unreg-cap`);
-    assert.equal(unregCapRes.error.code, 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=reg-unreg-cap-code`);
-
-    const dupInst = { manifest: manifests[0], async initialize() { return { ok: true, value: undefined }; }, async dispose() {} };
-    const dupRegRes = createExtensionRegistry({
-      registeredCapabilities: allCaps,
-      entries: [{ instance: dupInst }, { instance: dupInst }],
-    });
-    assert.equal(dupRegRes.ok, false, `seed=0x${seed.toString(16)} tag=reg-dup-inst`);
-    assert.equal(dupRegRes.error.code, 'CONFLICT', `seed=0x${seed.toString(16)} tag=reg-dup-inst-code`);
-
-    // Create live registry with generation hook
-    let isGenCurrent = true;
-    const disposedIds = new Set();
+    let currentGen = 1;
+    const disposeCounts = new Map();
     const capturedContexts = new Map();
-    const initFailIdx = modCount - 1;
-    const noValidatorIdx = modCount - 2;
+    const initFailIdx = moduleCount - 1;
+    const noValidatorIdx = moduleCount - 2;
+    const singleDisposeIdx = moduleCount - 3;
 
-    const entries = manifests.map((m, idx) => {
-      const instance = {
+    const entries = manifests.map((m, idx) => ({
+      instance: {
         manifest: m,
-        async initialize(ctx, _sig) {
-          capturedContexts.set(m.id, ctx);
-          if (idx === initFailIdx) return { ok: false, error: new Error('SECRET_INIT_ERROR') };
-          // Attempting proposeIntent BEFORE initialize finishes (phase === 'initializing') MUST return LOCKED!
-          const earlyProp = ctx.proposeIntent(makeTradeBinding(rng), { early: true });
-          assert.equal(earlyProp.ok, false, `seed=0x${seed.toString(16)} tag=early-propose-${m.id}`);
-          assert.equal(earlyProp.error.code, 'LOCKED', `seed=0x${seed.toString(16)} tag=early-propose-code-${m.id}`);
+        async initialize(ctx, signal) {
+          capturedContexts.set(m.id, { ctx, signal });
+          if (idx === initFailIdx) {
+            return { ok: false, error: { code: 'UNAVAILABLE', message: 'SECRET_INIT_DETAIL' } };
+          }
+          // Calling proposeIntent while phase === 'initializing' MUST fail LOCKED
+          const b = makeTradeBinding(rng);
+          const early = ctx.proposeIntent(b, { probe: true });
+          assertRefusal(early, 'LOCKED', `seed=0x${seed.toString(16)} tag=ext-init-early-propose-${idx}`);
+          proposeLockedInitHits++;
           return { ok: true, value: undefined };
         },
         async dispose() {
-          disposedIds.add(m.id);
+          disposeCounts.set(m.id, (disposeCounts.get(m.id) ?? 0) + 1);
         },
-      };
-      if (idx === noValidatorIdx) return { instance };
-      return {
-        instance,
-        validateProposal(_binding, input) {
-          const obj = input;
-          const schemaHash = typeof obj?.schemaHash === 'string' ? obj.schemaHash : m.schemaHashes[0];
-          return { ok: true, value: { schemaHash, value: obj } };
-        },
-      };
-    });
+      },
+      ...(idx === noValidatorIdx
+        ? {}
+        : {
+            validateProposal: (_binding, input) => {
+              if (input && typeof input === 'object' && input.__forceUndeclaredSchema === true) {
+                return { ok: true, value: { schemaHash: '0'.repeat(64), value: input } };
+              }
+              if (input && typeof input === 'object' && input.__forceValidatorError === true) {
+                return { ok: false, error: new Error('SECRET_VALIDATOR_FAIL') };
+              }
+              return { ok: true, value: { schemaHash: m.schemaHashes[0], value: input } };
+            },
+          }),
+    }));
 
     const regRes = createExtensionRegistry({
-      registeredCapabilities: allCaps,
       entries,
-      generation: 7,
-      isCurrent: gen => gen === 7 && isGenCurrent,
+      registeredCapabilities: allCaps,
+      generation: 1,
+      isCurrent: g => g === currentGen,
     });
-    assert.equal(regRes.ok, true, `seed=0x${seed.toString(16)} tag=reg-create`);
+    assert.equal(regRes.ok, true, `seed=0x${seed.toString(16)} tag=ext-reg-create`);
     const reg = regRes.value;
-    assert.equal(reg.generation, 7, `seed=0x${seed.toString(16)} tag=reg-generation`);
 
     try {
-      // 1. Randomized negotiate() permutation invariance & exact error codes
-      for (let step = 0; step < 30; step++) {
-        const tag = `seed=0x${seed.toString(16)} tag=neg-${step}`;
-        const subset = rng.shuffle(manifests).slice(0, rng.nextInt(1, modCount));
-        const n1 = reg.negotiate(subset);
-        const n2 = reg.negotiate(rng.shuffle(subset));
-        assert.equal(n1.ok, true, `${tag}: negotiate subset succeeds`);
-        assert.equal(n2.ok, true, `${tag}: permuted negotiate succeeds`);
-        assertDeepFrozen(n1, tag);
-        assert.deepEqual(n2.value, n1.value, `${tag}: negotiation permutation invariance`);
-        for (let k = 1; k < n1.value.length; k++) {
-          assert.equal(n1.value[k - 1].id < n1.value[k].id, true, `${tag}: sorted by id`);
-        }
-        negotiatedOkHits++;
-
-        // Same id wrong protocolVersion -> UNSUPPORTED_VERSION
-        const wrongVer = reg.negotiate([{ ...subset[0], protocolVersion: subset[0].protocolVersion + 100 }]);
-        assert.equal(wrongVer.ok, false, `${tag}: wrong protocolVersion refuses`);
-        assert.equal(wrongVer.error.code, 'UNSUPPORTED_VERSION', `${tag}: UNSUPPORTED_VERSION code`);
-        versionMismatchHits++;
-
-        // Unknown id -> UNSUPPORTED_PROVIDER; capability drift -> UNSUPPORTED_PROVIDER; dup id -> CONFLICT
-        const unknownId = reg.negotiate([{ ...subset[0], id: 'unknown-ext' }]);
-        assert.equal(unknownId.ok, false, `${tag}: unknown id refuses`);
-        assert.equal(unknownId.error.code, 'UNSUPPORTED_PROVIDER', `${tag}: unknown id code`);
-        const capDrift = reg.negotiate([{ ...subset[0], capabilities: [] }]);
-        assert.equal(capDrift.ok, false, `${tag}: capability drift refuses`);
-        assert.equal(capDrift.error.code, 'UNSUPPORTED_PROVIDER', `${tag}: capability drift code`);
-        const dupReq = reg.negotiate([subset[0], subset[0]]);
-        assert.equal(dupReq.ok, false, `${tag}: dup id in negotiate refuses`);
-        assert.equal(dupReq.error.code, 'CONFLICT', `${tag}: dup id CONFLICT`);
-        providerMismatchHits++;
+      // 1. Randomized negotiation permutation invariance + lexicographical id sorting
+      for (let i = 0; i < 20; i++) {
+        const tag = `seed=0x${seed.toString(16)} tag=ext-neg-${i}`;
+        const subset = rng.shuffle(manifests).slice(0, rng.nextInt(0, moduleCount));
+        const shuffled = subset.map(m => ({
+          ...m,
+          capabilities: rng.shuffle(m.capabilities),
+          schemaHashes: rng.shuffle(m.schemaHashes),
+        }));
+        const neg = reg.negotiate(shuffled);
+        assert.equal(neg.ok, true, `${tag}: negotiate valid subset succeeds`);
+        assertDeepFrozen(neg, tag);
+        const ids = neg.value.map(x => x.id);
+        const sortedIds = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        assert.deepEqual(ids, sortedIds, `${tag}: negotiated set sorted by id`);
+        negotiateOkHits++;
+        negotiateOrderChecked++;
       }
 
-      // 2. Initialize lifecycle: failing module becomes disabled & cannot negotiate/resolve; healthy modules become ready & idempotent
-      const validBinding = makeTradeBinding(rng);
-      const validIntentId = encodeBase64url(rng.bytes(32));
-      let nextProposedId = 'prop-001';
-      let returnBadBindingOnRead = false;
+      // Negotiation refusals: duplicate id, unknown provider, wrong protocolVersion, schemaHashes drift
+      assertRefusal(reg.negotiate([manifests[0], manifests[0]]), 'CONFLICT', `seed=0x${seed.toString(16)} tag=ext-neg-dup`);
+      negotiateDupIdHits++;
+
+      assertRefusal(reg.negotiate([makeManifest(rng, { id: 'unknown-ext', capabilities: [allCaps[0]] })]), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-neg-unknown`);
+      negotiateUnknownProviderHits++;
+
+      assertRefusal(reg.negotiate([{ ...manifests[0], protocolVersion: manifests[0].protocolVersion + 1 }]), 'UNSUPPORTED_VERSION', `seed=0x${seed.toString(16)} tag=ext-neg-wrong-ver`);
+      negotiateWrongVersionHits++;
+
+      assertRefusal(reg.negotiate([{ ...manifests[0], schemaHashes: [rng.hex(32)] }]), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-neg-schema-drift`);
+      negotiateSchemaDriftHits++;
+
+      // 2. Host ports with randomized bindings, non-null chain observations, and mutation checks
+      const primaryBinding = makeTradeBinding(rng);
+      const primaryChain = makeChainObservation(rng, primaryBinding);
+      let nextHostReturn = { ok: true, value: 'intent-id-001' };
+      const mutableView = {
+        binding: { ...primaryBinding },
+        chain: primaryChain,
+        chainHealth: 'fresh',
+        pendingIntentIds: [makeIntentId(1)],
+        fiatClaim: 'none',
+        walletGeneration: 1,
+      };
       const hostContext = {
         readTrade(b) {
+          if (b.tradeId === 'ff'.repeat(32)) {
+            return { ...mutableView, binding: makeTradeBinding(rng, { tradeId: 'ee'.repeat(32) }) };
+          }
+          if (b.tradeId === 'dd'.repeat(32)) {
+            return { ...mutableView, binding: b, chain: makeChainObservation(rng, makeTradeBinding(rng, { tradeId: 'cc'.repeat(32) })) };
+          }
+          if (b.tradeId === primaryBinding.tradeId) return mutableView;
           return {
-            binding: returnBadBindingOnRead ? { ...b, tradeId: `${b.tradeId}-wrong` } : b,
-            chain: null,
+            binding: b,
+            chain: makeChainObservation(rng, b),
             chainHealth: 'fresh',
-            pendingIntentIds: [validIntentId],
+            pendingIntentIds: [],
             fiatClaim: 'none',
-            walletGeneration: 1,
+            walletGeneration: 0,
           };
         },
-        proposeIntent(_b, payload) {
-          assertDeepFrozen(payload, `seed=0x${seed.toString(16)} tag=host-received-frozen`);
-          return { ok: true, value: nextProposedId };
+        proposeIntent() {
+          return nextHostReturn;
         },
       };
 
-      const ac = new AbortController();
+      // Failing initialization returns sanitized UNAVAILABLE, disposes once, and excludes module from resolve & negotiate
       const failFacade = reg.resolve(manifests[initFailIdx].id, manifests[initFailIdx].protocolVersion);
-      assert.ok(failFacade, `seed=0x${seed.toString(16)} tag=resolve-fail-mod`);
-      const failInit = await failFacade.initialize(hostContext, ac.signal);
-      assert.equal(failInit.ok, false, `seed=0x${seed.toString(16)} tag=init-fail-mod`);
-      assert.doesNotMatch(JSON.stringify(failInit), /SECRET_INIT_ERROR/, `seed=0x${seed.toString(16)} tag=init-fail-sanitized`);
-      assert.equal(reg.resolve(manifests[initFailIdx].id, manifests[initFailIdx].protocolVersion), null, `seed=0x${seed.toString(16)} tag=disabled-unresolved`);
-      assert.equal(reg.negotiate([manifests[initFailIdx]]).ok, false, `seed=0x${seed.toString(16)} tag=disabled-unnegotiable`);
+      assert.ok(failFacade !== null, `seed=0x${seed.toString(16)} tag=ext-fail-resolve`);
+      const failInit = await failFacade.initialize(hostContext, new AbortController().signal);
+      assertRefusal(failInit, 'UNAVAILABLE', `seed=0x${seed.toString(16)} tag=ext-fail-init`, false);
+      assert.equal(JSON.stringify(failInit.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=ext-fail-init-sanitized`);
+      assert.equal(reg.resolve(manifests[initFailIdx].id, manifests[initFailIdx].protocolVersion), null, `seed=0x${seed.toString(16)} tag=ext-fail-excluded`);
+      assertRefusal(reg.negotiate([manifests[initFailIdx]]), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-fail-neg-excluded`);
 
-      // Ready module + idempotent re-initialize + noValidator module
-      const goodManifest = manifests[0];
-      const goodFacade = reg.resolve(goodManifest.id, goodManifest.protocolVersion);
-      assert.ok(goodFacade, `seed=0x${seed.toString(16)} tag=resolve-good`);
-      assert.equal((await goodFacade.initialize(hostContext, ac.signal)).ok, true, `seed=0x${seed.toString(16)} tag=init-good`);
-      assert.equal((await goodFacade.initialize(hostContext, ac.signal)).ok, true, `seed=0x${seed.toString(16)} tag=init-good-idempotent`);
+      // Ready module without validator -> UNSUPPORTED_PROVIDER on proposeIntent
+      const noValFacade = reg.resolve(manifests[noValidatorIdx].id, manifests[noValidatorIdx].protocolVersion);
+      assert.ok(noValFacade !== null, `seed=0x${seed.toString(16)} tag=ext-noval-resolve`);
+      const noValInit = await noValFacade.initialize(hostContext, new AbortController().signal);
+      assert.equal(noValInit.ok, true, `seed=0x${seed.toString(16)} tag=ext-noval-init`);
+      const noValRes = capturedContexts.get(manifests[noValidatorIdx].id).ctx.proposeIntent(primaryBinding, { ok: 1 });
+      assertRefusal(noValRes, 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-noval-propose`);
+      proposeUnsupportedNoValidatorHits++;
 
-      const noValManifest = manifests[noValidatorIdx];
-      const noValFacade = reg.resolve(noValManifest.id, noValManifest.protocolVersion);
-      assert.equal((await noValFacade.initialize(hostContext, ac.signal)).ok, true, `seed=0x${seed.toString(16)} tag=init-noval`);
-      const noValProp = capturedContexts.get(noValManifest.id).proposeIntent(validBinding, { a: 1 });
-      assert.equal(noValProp.ok, false, `seed=0x${seed.toString(16)} tag=noval-propose-refused`);
-      assert.equal(noValProp.error.code, 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=noval-propose-code`);
+      // Primary ready module: randomized proposals + TradeView detachment + chain mismatch + exact snapshotProposal N vs N+1 limits
+      const readyFacade = reg.resolve(manifests[0].id, manifests[0].protocolVersion);
+      assert.ok(readyFacade !== null, `seed=0x${seed.toString(16)} tag=ext-ready-resolve`);
+      const readyInit = await readyFacade.initialize(hostContext, new AbortController().signal);
+      assert.equal(readyInit.ok, true, `seed=0x${seed.toString(16)} tag=ext-ready-init`);
+      // Idempotent second initialize when already ready
+      const readyInit2 = await readyFacade.initialize(hostContext, new AbortController().signal);
+      assert.equal(readyInit2.ok, true, `seed=0x${seed.toString(16)} tag=ext-ready-init-idem`);
 
-      // 3. Scoped context readTrade & proposeIntent security boundaries
-      const ctx = capturedContexts.get(goodManifest.id);
-      const readOk = ctx.readTrade(validBinding);
-      assert.ok(readOk, `seed=0x${seed.toString(16)} tag=read-trade-ok`);
-      assertDeepFrozen(readOk, `seed=0x${seed.toString(16)} tag=read-trade-frozen`);
-      returnBadBindingOnRead = true;
-      assert.equal(ctx.readTrade(validBinding), null, `seed=0x${seed.toString(16)} tag=read-trade-binding-mismatch`);
-      returnBadBindingOnRead = false;
-      readTradeMismatchNullHits++;
+      const { ctx, signal: modSignal } = capturedContexts.get(manifests[0].id);
+      assert.equal(modSignal.aborted, false, `seed=0x${seed.toString(16)} tag=ext-ready-signal-live`);
 
-      // Valid proposal succeeds & detaches frozen payload
-      const propOk = ctx.proposeIntent(validBinding, { schemaHash: goodManifest.schemaHashes[0], note: 'hello' });
-      assert.equal(propOk.ok, true, `seed=0x${seed.toString(16)} tag=prop-ok`);
-      assert.equal(propOk.value, nextProposedId, `seed=0x${seed.toString(16)} tag=prop-id`);
-      proposalAcceptedHits++;
+      // Valid TradeView with non-null chain + detachment check
+      const tvOk = ctx.readTrade(primaryBinding);
+      assert.ok(tvOk !== null, `seed=0x${seed.toString(16)} tag=ext-read-valid-chain`);
+      assertDeepFrozen(tvOk, `seed=0x${seed.toString(16)} tag=ext-read-frozen`);
+      assert.equal(tvOk.chain.anchor.hash, primaryChain.anchor.hash, `seed=0x${seed.toString(16)} tag=ext-read-chain-preserved`);
+      mutableView.pendingIntentIds.push(makeIntentId(2));
+      assert.equal(tvOk.pendingIntentIds.length, 1, `seed=0x${seed.toString(16)} tag=ext-read-detached`);
+      mutableView.pendingIntentIds.pop();
+      readTradeValidChainHits++;
+      readTradeDetachedHits++;
 
-      // Undeclared schemaHash -> UNSUPPORTED_PROVIDER
-      const badSchema = ctx.proposeIntent(validBinding, { schemaHash: '00'.repeat(32) });
-      assert.equal(badSchema.ok, false, `seed=0x${seed.toString(16)} tag=prop-bad-schema`);
-      assert.equal(badSchema.error.code, 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=prop-bad-schema-code`);
-      proposalSchemaRefusedHits++;
+      // Mismatched TradeView binding AND mismatched chain.binding both return null
+      assert.equal(ctx.readTrade(makeTradeBinding(rng, { tradeId: 'ff'.repeat(32) })), null, `seed=0x${seed.toString(16)} tag=ext-read-binding-mismatch`);
+      assert.equal(ctx.readTrade(makeTradeBinding(rng, { tradeId: 'dd'.repeat(32) })), null, `seed=0x${seed.toString(16)} tag=ext-read-chain-mismatch`);
+      readTradeMismatchRefusedHits++;
 
-      // Depth > EXTENSION_LIMITS.proposalDepth (16) -> LIMIT_EXCEEDED
-      let deep = { leaf: 1 };
-      for (let d = 0; d <= EXTENSION_LIMITS.proposalDepth; d++) deep = { nested: deep };
-      const deepRes = ctx.proposeIntent(validBinding, deep);
-      assert.equal(deepRes.ok, false, `seed=0x${seed.toString(16)} tag=prop-deep`);
-      assert.equal(deepRes.error.code, 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=prop-deep-code`);
-      proposalDepthLimitHits++;
-
-      // Bytes > EXTENSION_LIMITS.proposalBytes (65,536) -> LIMIT_EXCEEDED
-      const bigRes = ctx.proposeIntent(validBinding, { big: 'x'.repeat(EXTENSION_LIMITS.proposalBytes + 1) });
-      assert.equal(bigRes.ok, false, `seed=0x${seed.toString(16)} tag=prop-big`);
-      assert.equal(bigRes.error.code, 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=prop-big-code`);
-      proposalBytesLimitHits++;
-
-      // Cyclic object & getter trap -> INVALID_INPUT (0 getter hits)
-      const cyclic = { a: 1 };
-      cyclic.self = cyclic;
-      const cycRes = ctx.proposeIntent(validBinding, cyclic);
-      assert.equal(cycRes.ok, false, `seed=0x${seed.toString(16)} tag=prop-cyclic`);
-      assert.equal(cycRes.error.code, 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=prop-cyclic-code`);
-      proposalCycleRefusedHits++;
-
-      const trappedProp = Object.defineProperty({}, 'x', {
-        enumerable: true,
-        get() {
-          getterHits++;
-          return 1;
-        },
-      });
-      const trappedPropRes = ctx.proposeIntent(validBinding, trappedProp);
-      assert.equal(trappedPropRes.ok, false, `seed=0x${seed.toString(16)} tag=prop-trapped`);
-      assert.equal(trappedPropRes.error.code, 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=prop-trapped-code`);
-
-      // Invalid core proposeIntent return ID -> INTEGRITY_FAILURE
-      nextProposedId = 'invalid id with spaces!';
-      const badCoreId = ctx.proposeIntent(validBinding, { schemaHash: goodManifest.schemaHashes[0] });
-      assert.equal(badCoreId.ok, false, `seed=0x${seed.toString(16)} tag=prop-bad-core-id`);
-      assert.equal(badCoreId.error.code, 'INTEGRITY_FAILURE', `seed=0x${seed.toString(16)} tag=prop-bad-core-id-code`);
-      nextProposedId = 'prop-002';
-
-      // 4. Generation retirement (isCurrent flips false): immediately locks negotiate/resolve/readTrade/proposeIntent & disposes all
-      isGenCurrent = false;
-      assert.equal(reg.resolve(goodManifest.id, goodManifest.protocolVersion), null, `seed=0x${seed.toString(16)} tag=retired-resolve`);
-      const retiredNeg = reg.negotiate([goodManifest]);
-      assert.equal(retiredNeg.ok, false, `seed=0x${seed.toString(16)} tag=retired-negotiate`);
-      assert.equal(retiredNeg.error.code, 'LOCKED', `seed=0x${seed.toString(16)} tag=retired-negotiate-code`);
-      assert.equal(ctx.readTrade(validBinding), null, `seed=0x${seed.toString(16)} tag=retired-readTrade`);
-      const retiredProp = ctx.proposeIntent(validBinding, { schemaHash: goodManifest.schemaHashes[0] });
-      assert.equal(retiredProp.ok, false, `seed=0x${seed.toString(16)} tag=retired-propose`);
-      assert.equal(retiredProp.error.code, 'LOCKED', `seed=0x${seed.toString(16)} tag=retired-propose-code`);
-      await reg.disposeAll();
-      for (const m of manifests) {
-        assert.equal(disposedIds.has(m.id), true, `seed=0x${seed.toString(16)} tag=retired-disposed-${m.id}`);
+      // 20 randomized proposals (including null-prototype valid object & proposal detachment)
+      for (let p = 0; p < 20; p++) {
+        const pTag = `seed=0x${seed.toString(16)} tag=ext-rand-prop-${p}`;
+        const prop = p === 0 ? Object.assign(Object.create(null), { nullProto: true }) : makeRandomProposal(rng);
+        nextHostReturn = { ok: true, value: `intent-${seed.toString(16)}-${p}` };
+        const pRes = ctx.proposeIntent(primaryBinding, prop);
+        assert.equal(pRes.ok, true, `${pTag}: randomized proposal succeeds`);
+        assert.equal(pRes.value, `intent-${seed.toString(16)}-${p}`, `${pTag}: proposal returns core id`);
+        proposeOkHits++;
       }
-      generationRetiredHits++;
+
+      // Undeclared schemaHash & sanitized validator/host errors
+      assertRefusal(ctx.proposeIntent(primaryBinding, { __forceUndeclaredSchema: true }), 'UNSUPPORTED_PROVIDER', `seed=0x${seed.toString(16)} tag=ext-undeclared-schema`);
+      proposeUndeclaredSchemaHits++;
+
+      const valErrRes = ctx.proposeIntent(primaryBinding, { __forceValidatorError: true });
+      assertRefusal(valErrRes, 'UNAVAILABLE', `seed=0x${seed.toString(16)} tag=ext-validator-err`, false);
+      assert.equal(JSON.stringify(valErrRes.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=ext-validator-err-sanitized`);
+
+      nextHostReturn = { ok: false, error: new Error('SECRET_HOST_PROPOSE_FAIL') };
+      const hostErrRes = ctx.proposeIntent(primaryBinding, { a: 1 });
+      assertRefusal(hostErrRes, 'UNAVAILABLE', `seed=0x${seed.toString(16)} tag=ext-host-err`, false);
+      assert.equal(JSON.stringify(hostErrRes.error).includes('SECRET'), false, `seed=0x${seed.toString(16)} tag=ext-host-err-sanitized`);
+
+      // Malformed CoreResult & invalid core return ID -> INTEGRITY_FAILURE
+      for (const [label, badRet] of [
+        ['bad-id-spaces', { ok: true, value: 'bad id with spaces!' }],
+        ['empty-id', { ok: true, value: '' }],
+        ['non-string-id', { ok: true, value: 42 }],
+        ['malformed-result-shape', { ok: 'yes', value: 'id' }],
+      ]) {
+        nextHostReturn = badRet;
+        assertRefusal(ctx.proposeIntent(primaryBinding, { a: 1 }), 'INTEGRITY_FAILURE', `seed=0x${seed.toString(16)} tag=ext-integrity-${label}`);
+      }
+      proposeIntegrityHits++;
+      nextHostReturn = { ok: true, value: 'intent-exact-ok' };
+
+      // Exact snapshotProposal N vs N+1 limits:
+      // Depth: 16 nested arrays around leaf (leaf at depth 16) passes; 17 fails LIMIT_EXCEEDED
+      let depth16 = 1;
+      for (let d = 0; d < EXTENSION_LIMITS.proposalDepth; d++) depth16 = [depth16];
+      assert.equal(ctx.proposeIntent(primaryBinding, depth16).ok, true, `seed=0x${seed.toString(16)} tag=ext-depth-16-pass`);
+      assertRefusal(ctx.proposeIntent(primaryBinding, [depth16]), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-depth-17-fail`);
+
+      // Bytes (ASCII): {"a":"..."} overhead = 8 -> 65528 passes (exact 65536 bytes), 65529 fails (65537 bytes, catching manifest.ts:90!)
+      const asciiExact = { a: 'x'.repeat(EXTENSION_LIMITS.proposalBytes - 8) };
+      assert.equal(utf8.encode(JSON.stringify(asciiExact)).byteLength, EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-len`);
+      assert.equal(ctx.proposeIntent(primaryBinding, asciiExact).ok, true, `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-65536-pass`);
+      assertRefusal(ctx.proposeIntent(primaryBinding, { a: 'x'.repeat(EXTENSION_LIMITS.proposalBytes - 7) }), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-bytes-ascii-65537-fail`);
+
+      // Bytes (Multi-byte UTF-8 '€' = 1 UTF-16 unit, 3 UTF-8 bytes -> bypasses units check and catches manifest.ts:90!)
+      const euroPass = { a: '€'.repeat(21_842) };
+      const euroFail = { a: '€'.repeat(21_843) };
+      assert.ok(utf8.encode(JSON.stringify(euroPass)).byteLength <= EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-pass-len`);
+      assert.ok(utf8.encode(JSON.stringify(euroFail)).byteLength > EXTENSION_LIMITS.proposalBytes, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-fail-len`);
+      assert.equal(ctx.proposeIntent(primaryBinding, euroPass).ok, true, `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-pass`);
+      assertRefusal(ctx.proposeIntent(primaryBinding, euroFail), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-bytes-utf8-fail`);
+
+      // Node count: 4096 nodes (1 array + 4095 leaves) passes vs 4097 fails LIMIT_EXCEEDED
+      assert.equal(ctx.proposeIntent(primaryBinding, Array(4095).fill(0)).ok, true, `seed=0x${seed.toString(16)} tag=ext-nodes-4096-pass`);
+      assertRefusal(ctx.proposeIntent(primaryBinding, Array(4096).fill(0)), 'LIMIT_EXCEEDED', `seed=0x${seed.toString(16)} tag=ext-nodes-4097-fail`);
+      proposeExactLimitHits++;
+
+      // Non-JSON / hostile proposal values -> INVALID_INPUT (and cycle -> INVALID_INPUT; __proto__ never pollutes Object.prototype)
+      const cyclic = {};
+      cyclic.self = cyclic;
+      for (const [label, badVal] of [
+        ['nan', Number.NaN],
+        ['inf', Number.POSITIVE_INFINITY],
+        ['undef', undefined],
+        ['bigint', 1n],
+        ['fn', () => {}],
+        ['date', new Date()],
+        ['map', new Map()],
+        ['cycle', cyclic],
+      ]) {
+        assertRefusal(ctx.proposeIntent(primaryBinding, badVal), 'INVALID_INPUT', `seed=0x${seed.toString(16)} tag=ext-bad-prop-${label}`);
+      }
+      const protoProp = JSON.parse('{"__proto__":{"polluted":true}}');
+      assert.equal(ctx.proposeIntent(primaryBinding, protoProp).ok, true, `seed=0x${seed.toString(16)} tag=ext-proto-prop-inert`);
+      assert.equal(({}).polluted, undefined, `seed=0x${seed.toString(16)} tag=ext-object-proto-unpolluted`);
+
+      // Single-module facade.dispose() isolates disposal to that module; peer ready module stays active!
+      const singleFacade = reg.resolve(manifests[singleDisposeIdx].id, manifests[singleDisposeIdx].protocolVersion);
+      assert.ok(singleFacade !== null, `seed=0x${seed.toString(16)} tag=ext-single-resolve`);
+      assert.equal((await singleFacade.initialize(hostContext, new AbortController().signal)).ok, true, `seed=0x${seed.toString(16)} tag=ext-single-init`);
+      await singleFacade.dispose();
+      assert.equal(disposeCounts.get(manifests[singleDisposeIdx].id), 1, `seed=0x${seed.toString(16)} tag=ext-single-disposed-once`);
+      assert.equal(reg.resolve(manifests[singleDisposeIdx].id, manifests[singleDisposeIdx].protocolVersion), null, `seed=0x${seed.toString(16)} tag=ext-single-removed`);
+      assert.equal(ctx.proposeIntent(primaryBinding, { peerAlive: true }).ok, true, `seed=0x${seed.toString(16)} tag=ext-peer-still-alive`);
+
+      // Generation retirement revokes live registry, aborts signal, disposes all remaining modules exactly once
+      currentGen = 2;
+      assert.equal(reg.resolve(manifests[0].id, manifests[0].protocolVersion), null, `seed=0x${seed.toString(16)} tag=ext-retire-resolve`);
+      assertRefusal(reg.negotiate([manifests[0]]), 'LOCKED', `seed=0x${seed.toString(16)} tag=ext-retire-neg`);
+      assertRefusal(ctx.proposeIntent(primaryBinding, { after: true }), 'LOCKED', `seed=0x${seed.toString(16)} tag=ext-retire-propose`);
+      assert.equal(ctx.readTrade(primaryBinding), null, `seed=0x${seed.toString(16)} tag=ext-retire-read`);
+      assert.equal(modSignal.aborted, true, `seed=0x${seed.toString(16)} tag=ext-retire-signal-aborted`);
+      await reg.disposeAll();
+      // Every single registered module must have been disposed EXACTLY ONCE (never 0, never >= 2)
+      for (const m of manifests) {
+        assert.equal(disposeCounts.get(m.id), 1, `seed=0x${seed.toString(16)} tag=ext-disposed-exactly-once-${m.id}`);
+      }
+      generationRetireHits++;
     } finally {
       await reg.disposeAll();
     }
   }
 
-  assert.equal(getterHits, 0, `seed=0xe7100002 tag=cov-ext-getter-hits`);
-  assert.equal(negotiatedOkHits, 60, `seed=0xe7100002 tag=cov-ext-neg-ok`);
-  assert.equal(versionMismatchHits, 60, `seed=0xe7100002 tag=cov-ext-ver-mismatch`);
-  assert.equal(providerMismatchHits, 60, `seed=0xe7100002 tag=cov-ext-prov-mismatch`);
-  assert.equal(proposalAcceptedHits, 2, `seed=0xe7100002 tag=cov-ext-prop-ok`);
-  assert.equal(proposalSchemaRefusedHits, 2, `seed=0xe7100002 tag=cov-ext-prop-schema`);
-  assert.equal(proposalDepthLimitHits, 2, `seed=0xe7100002 tag=cov-ext-prop-depth`);
-  assert.equal(proposalBytesLimitHits, 2, `seed=0xe7100002 tag=cov-ext-prop-bytes`);
-  assert.equal(proposalCycleRefusedHits, 2, `seed=0xe7100002 tag=cov-ext-prop-cycle`);
-  assert.equal(readTradeMismatchNullHits, 2, `seed=0xe7100002 tag=cov-ext-read-mismatch`);
-  assert.equal(generationRetiredHits, 2, `seed=0xe7100002 tag=cov-ext-gen-retired`);
+  // Dedicated exact caps, concurrency, AbortSignal, throwing/non-undefined init, multi-version registration, throwing isCurrent, pendingIntentIds cap
+  {
+    const tag = 'seed=0xe7029999';
+    const rng = createPrng(0xe7029999);
+    const noopHost = {
+      readTrade: () => null,
+      proposeIntent: () => ({ ok: true, value: 'id-1' }),
+    };
+
+    // 1. Exact caps: registrations 64 vs 65, registeredCapabilities 256 vs 257, negotiate modules 16 vs 17
+    const caps256 = Array.from({ length: 256 }, (_, k) => `c${k}`);
+    const mkEntry = (id, ver = 1, cap = 'c0') => ({
+      instance: {
+        manifest: makeManifest(rng, { id, protocolVersion: ver, capabilities: [cap], schemaHashes: ['a'.repeat(64)] }),
+        async initialize() { return { ok: true, value: undefined }; },
+        async dispose() {},
+      },
+    });
+    const entries64 = Array.from({ length: EXTENSION_LIMITS.registrations }, (_, k) => mkEntry(`reg-${k}`));
+    const reg64 = createExtensionRegistry({ entries: entries64, registeredCapabilities: caps256 });
+    assert.equal(reg64.ok, true, `${tag}: exact 64 registrations & 256 caps succeed`);
+    try {
+      const mods16 = entries64.slice(0, EXTENSION_LIMITS.modules).map(e => e.instance.manifest);
+      const mods17 = entries64.slice(0, EXTENSION_LIMITS.modules + 1).map(e => e.instance.manifest);
+      assert.equal(reg64.value.negotiate(mods16).ok, true, `${tag}: negotiate 16 modules succeeds`);
+      assertRefusal(reg64.value.negotiate(mods17), 'LIMIT_EXCEEDED', `${tag}: negotiate 17 modules fails LIMIT_EXCEEDED`);
+    } finally {
+      await reg64.value.disposeAll();
+    }
+
+    assertRefusal(createExtensionRegistry({ entries: [...entries64, mkEntry('reg-65')], registeredCapabilities: caps256 }), 'LIMIT_EXCEEDED', `${tag}: 65 registrations fails LIMIT_EXCEEDED`);
+    assertRefusal(createExtensionRegistry({ entries: [], registeredCapabilities: [...caps256, 'c256'] }), 'LIMIT_EXCEEDED', `${tag}: 257 registeredCapabilities fails LIMIT_EXCEEDED`);
+
+    // 2. Duplicate (id, protocolVersion) -> CONFLICT vs same id with distinct protocolVersion -> ALLOWED
+    const dupSameVer = createExtensionRegistry({ entries: [mkEntry('same-id', 1), mkEntry('same-id', 1)], registeredCapabilities: ['c0'] });
+    assertRefusal(dupSameVer, 'CONFLICT', `${tag}: duplicate (id, protocolVersion) fails CONFLICT`);
+    const sameIdDiffVer = createExtensionRegistry({ entries: [mkEntry('same-id', 1), mkEntry('same-id', 2)], registeredCapabilities: ['c0'] });
+    assert.equal(sameIdDiffVer.ok, true, `${tag}: same id with distinct protocolVersion allowed`);
+    await sameIdDiffVer.value.disposeAll();
+
+    // 3. Concurrency (phase === 'initializing' -> CONFLICT), pre-aborted & mid-flight AbortSignal (CANCELLED), forged/throwing AbortSignal (INVALID_INPUT), throwing init (UNAVAILABLE), non-undefined init value (INTEGRITY_FAILURE), pendingIntentIds 1024 vs 1025 & duplicates
+    const gate = deferred();
+    const mConc = makeManifest(rng, { id: 'conc-ext', protocolVersion: 1, capabilities: ['c0'], schemaHashes: ['a'.repeat(64)] });
+    const mAbort = makeManifest(rng, { id: 'abort-ext', protocolVersion: 1, capabilities: ['c0'], schemaHashes: ['a'.repeat(64)] });
+    const mThrow = makeManifest(rng, { id: 'throw-ext', protocolVersion: 1, capabilities: ['c0'], schemaHashes: ['a'.repeat(64)] });
+    const mBadVal = makeManifest(rng, { id: 'badval-ext', protocolVersion: 1, capabilities: ['c0'], schemaHashes: ['a'.repeat(64)] });
+    const abortGate = deferred();
+    let concCtx = null;
+
+    const regLife = createExtensionRegistry({
+      registeredCapabilities: ['c0'],
+      entries: [
+        { instance: { manifest: mConc, async initialize(c) { concCtx = c; await gate.promise; return { ok: true, value: undefined }; }, async dispose() {} } },
+        { instance: { manifest: mAbort, async initialize() { await abortGate.promise; return { ok: true, value: undefined }; }, async dispose() {} } },
+        { instance: { manifest: mThrow, async initialize() { throw new Error('SECRET_INIT_THROW'); }, async dispose() {} } },
+        { instance: { manifest: mBadVal, async initialize() { return { ok: true, value: 'unexpected-non-undefined' }; }, async dispose() {} } },
+      ],
+    });
+    assert.equal(regLife.ok, true, `${tag}: lifecycle reg create`);
+    try {
+      const fConc = regLife.value.resolve(mConc.id, 1);
+      assert.ok(fConc !== null, `${tag}: fConc resolved`);
+      // Pre-aborted & forged/throwing AbortSignal
+      const preAc = new AbortController();
+      preAc.abort();
+      assertRefusal(await fConc.initialize(noopHost, preAc.signal), 'CANCELLED', `${tag}: pre-aborted init CANCELLED`);
+      assertRefusal(await fConc.initialize(noopHost, {}), 'INVALID_INPUT', `${tag}: forged signal INVALID_INPUT`);
+      assertRefusal(await fConc.initialize(noopHost, new Proxy(new AbortController().signal, { get() { throw new Error('SECRET_SIG'); } })), 'INVALID_INPUT', `${tag}: throwing proxy signal INVALID_INPUT`);
+
+      // Concurrent initialize -> CONFLICT while first is initializing
+      const p1 = fConc.initialize({
+        readTrade(b) {
+          if (b.tradeId === '11'.repeat(32)) return { binding: b, chain: null, chainHealth: 'fresh', pendingIntentIds: Array.from({ length: 1024 }, (_, k) => makeIntentId(k)), fiatClaim: 'none', walletGeneration: 0 };
+          if (b.tradeId === '22'.repeat(32)) return { binding: b, chain: null, chainHealth: 'fresh', pendingIntentIds: Array.from({ length: 1025 }, (_, k) => makeIntentId(k)), fiatClaim: 'none', walletGeneration: 0 };
+          return { binding: b, chain: null, chainHealth: 'fresh', pendingIntentIds: [makeIntentId(99), makeIntentId(99)], fiatClaim: 'none', walletGeneration: 0 };
+        },
+        proposeIntent: () => ({ ok: true, value: 'ok' }),
+      }, new AbortController().signal);
+      await Promise.resolve();
+      assertRefusal(await fConc.initialize(noopHost, new AbortController().signal), 'CONFLICT', `${tag}: concurrent init CONFLICT`);
+      gate.resolve();
+      assert.equal((await p1).ok, true, `${tag}: first init succeeds`);
+
+      // pendingIntentIds exact 1024 pass vs 1025 & duplicates fail (readTrade -> null)
+      assert.ok(concCtx.readTrade(makeTradeBinding(rng, { tradeId: '11'.repeat(32) })) !== null, `${tag}: 1024 pendingIntentIds passes`);
+      assert.equal(concCtx.readTrade(makeTradeBinding(rng, { tradeId: '22'.repeat(32) })), null, `${tag}: 1025 pendingIntentIds rejected`);
+      assert.equal(concCtx.readTrade(makeTradeBinding(rng, { tradeId: '33'.repeat(32) })), null, `${tag}: duplicate pendingIntentIds rejected`);
+
+      // Mid-flight AbortSignal -> CANCELLED + disposed
+      const fAbort = regLife.value.resolve(mAbort.id, 1);
+      const midAc = new AbortController();
+      const pAbort = fAbort.initialize(noopHost, midAc.signal);
+      await Promise.resolve();
+      midAc.abort();
+      assertRefusal(await pAbort, 'CANCELLED', `${tag}: mid-flight abort CANCELLED`);
+      abortGate.resolve();
+      assert.equal(regLife.value.resolve(mAbort.id, 1), null, `${tag}: aborted module disposed`);
+
+      // Throwing initialize -> UNAVAILABLE (no secret leak); non-undefined value -> INTEGRITY_FAILURE
+      const fThrow = regLife.value.resolve(mThrow.id, 1);
+      const rThrow = await fThrow.initialize(noopHost, new AbortController().signal);
+      assertRefusal(rThrow, 'UNAVAILABLE', `${tag}: throwing init UNAVAILABLE`);
+      assert.equal(JSON.stringify(rThrow.error).includes('SECRET'), false, `${tag}: throwing init sanitized`);
+
+      const fBadVal = regLife.value.resolve(mBadVal.id, 1);
+      assertRefusal(await fBadVal.initialize(noopHost, new AbortController().signal), 'INTEGRITY_FAILURE', `${tag}: non-undefined init value INTEGRITY_FAILURE`);
+    } finally {
+      await regLife.value.disposeAll();
+    }
+
+    // 4. Throwing / non-boolean isCurrent permanently retires registry -> LOCKED
+    for (const [label, fn] of [['throws', () => { throw new Error('SECRET_CUR'); }], ['truthy-non-bool', () => 1]]) {
+      const rIc = createExtensionRegistry({ entries: [mkEntry('ic-ext', 1)], registeredCapabilities: ['c0'], isCurrent: fn });
+      assert.equal(rIc.ok, true, `${tag}: isCurrent-${label}-create`);
+      try {
+        assertRefusal(rIc.value.negotiate([]), 'LOCKED', `${tag}: isCurrent-${label}-locked`);
+      } finally {
+        await rIc.value.disposeAll();
+      }
+    }
+  }
+
+  assert.equal(negotiateOkHits, 40, `${seedsLabel} tag=cov-ext-neg-ok`);
+  assert.equal(negotiateOrderChecked, 40, `${seedsLabel} tag=cov-ext-neg-order`);
+  assert.equal(negotiateUnknownProviderHits, 2, `${seedsLabel} tag=cov-ext-neg-unknown`);
+  assert.equal(negotiateWrongVersionHits, 2, `${seedsLabel} tag=cov-ext-neg-wrong-ver`);
+  assert.equal(negotiateSchemaDriftHits, 2, `${seedsLabel} tag=cov-ext-neg-schema-drift`);
+  assert.equal(negotiateDupIdHits, 2, `${seedsLabel} tag=cov-ext-neg-dup`);
+  assert.equal(proposeOkHits, 40, `${seedsLabel} tag=cov-ext-propose-ok`);
+  assert.ok(proposeLockedInitHits >= 6, `${seedsLabel} tag=cov-ext-propose-locked-init`);
+  assert.equal(proposeUnsupportedNoValidatorHits, 2, `${seedsLabel} tag=cov-ext-propose-no-val`);
+  assert.equal(proposeUndeclaredSchemaHits, 2, `${seedsLabel} tag=cov-ext-propose-undeclared`);
+  assert.equal(proposeExactLimitHits, 2, `${seedsLabel} tag=cov-ext-propose-exact-limits`);
+  assert.equal(proposeIntegrityHits, 2, `${seedsLabel} tag=cov-ext-propose-integrity`);
+  assert.equal(readTradeValidChainHits, 2, `${seedsLabel} tag=cov-ext-read-chain`);
+  assert.equal(readTradeMismatchRefusedHits, 2, `${seedsLabel} tag=cov-ext-read-mismatch`);
+  assert.equal(readTradeDetachedHits, 2, `${seedsLabel} tag=cov-ext-read-detached`);
+  assert.equal(generationRetireHits, 2, `${seedsLabel} tag=cov-ext-gen-retire`);
 });
