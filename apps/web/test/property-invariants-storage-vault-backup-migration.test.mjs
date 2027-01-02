@@ -2335,7 +2335,8 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, PASS_A, undefined, 'bad')).error.code, 'INVALID_INPUT', `${tag}: verifyBackup bad assertCurrent -> INVALID_INPUT`);
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, '')).error.code, 'INVALID_INPUT', `${tag}: verifyBackup empty pass -> INVALID_INPUT`);
     assert.equal((await vault.verifyBackup(s2.sessionId, 'not-bytes', PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup non-Uint8Array -> INVALID_INPUT`);
-    assert.equal((await vault.verifyBackup(s2.sessionId, new Uint16Array(4), PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup non-Uint8Array TypedArray (Uint16Array) -> INVALID_INPUT`);
+    assert.equal((await vault.verifyBackup(s2.sessionId, new Uint8ClampedArray(backup2), PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup valid-payload Uint8ClampedArray rejected before parse -> INVALID_INPUT`);
+    assert.equal((await vault.verifyBackup(s2.sessionId, new Uint16Array(4), PASS_A, preAbOps.signal)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup Uint16Array rejected before pre-aborted signal -> INVALID_INPUT`);
     const overMaxVb = await vault.verifyBackup(s2.sessionId, new Uint8Array(MAX_BACKUP_BYTES + 1), PASS_A, preAbOps.signal);
     assert.equal(overMaxVb.error.code === 'LIMIT_EXCEEDED' && overMaxVb.error.retryable === false, true, `${tag}: verifyBackup > MAX_BACKUP_BYTES precedes pre-aborted signal -> non-retryable LIMIT_EXCEEDED`);
 
