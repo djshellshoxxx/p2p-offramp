@@ -1,7 +1,7 @@
 {
   "about": "Open issues found by the nightly Duet scan. Fix one, then delete its object from issues. Keep the file valid JSON.",
   "repo": "djshellshoxxx/p2p-offramp",
-  "updated": "2027-01-01",
+  "updated": "2027-01-02",
   "scanned": {
     "main": "61d86c00bc634e8a07db4435f5df19290ac568c3",
     "prs": {
@@ -36,9 +36,20 @@
       "410": "59044e20c8b8ac0602955402445e04883cb654b4",
       "411": "16cac45db555b6c18cf8bb41624c3f75709565ac",
       "415": "be86b1940ebb5edddf9b780c162dda335487f331",
-      "418": "bf2acb9e37be03aa4ba698615234af0d771e4d23"
+      "418": "bf2acb9e37be03aa4ba698615234af0d771e4d23",
+      "396": "a262e1b654bae829fdc00dc29309c20f2fc2df97",
+      "397": "c8ac4e22730ec6badd3aa02b9b37fbab9442ef53",
+      "398": "259e52fcc8f75d81e2806d18a85451322c0ef38d",
+      "399": "3f1ec5984a720672b8ca4a1ee7031f86e41f1ef7",
+      "413": "250058f6eaece9bd851aa1233b2396bb6898cdaf",
+      "414": "09723af8d1925380124a98e28d7717213ad540bc",
+      "380": "e104dc75fe3c6ba59908bd793a00c19bc382bd8e",
+      "381": "e9b7658e4e927153e2a09c58a5c37261fdfbdbea",
+      "388": "47ccc0141fb5a87243b64c59571ff0e6a60b2ea4",
+      "419": "7dcfc535adbf93d823c5b7a4258ba4cea84a7cce",
+      "420": "ee4ffb3fa3ec138e25669ec85a4dc9614ad2836f"
     },
-    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM tx lifecycle; Sepolia trade script; storage; EVM wallet modules; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: #336 delta to c4f600ec (courier, meetup, qr splits by line only); #340, #338, #328, #326; parts of #333, #335. 12-30: #344 to #348; #336 delta to 66fe6234; most of #343. Checked, not filed: preflight old block bounded by wall clock; hung RPC reads hold slot by design; Solana 64 tombstones documented; Solana peer ledger, acceptance, settlement planner, SPL, negotiation staged; migration registry empty by design; #336 delivery tracker never prunes 256 entries; sweep clock drift intended; exact Uint8Array prototype guards refuse Buffer but no product caller passes one (same for #395 wallet: web bridge copies first). 12-31: #391, #378, #393, #389, #386 (most), #390 (not chacha20), #385, #347 commit; in part #394, #392, #387, #383, #382. 2027-01-01: main unchanged. Read for regressions: #418, #411, #410, #415 (not every helper), #395 (not end of wallet.ts), #400 (journal, reservation; recovery in part). #397, #398, #399: failure helpers only, not reviewed. Checked against callers on main, some on #336: React events, QR camera and file flow, worker messages, settlement and review requests, registry labels. NOT READ: 349 to 377, 379, 380, 381, 384, 388, 396, 401 to 409, 412, 413, 414, 416, 417, 419 to 433 (425 to 433 mostly test-only pbt); 397 to 399 beyond helpers. Not covered: chain-solana intent; EVM contract acceptance; #339, #324; #336 demo root, Pages, review-model; most tests, docs, workflows; distribution and governance scripts on main outside #345, #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, UI copy."
+    "notes": "Static read only; no build or tests. Main covered to 12-28: EVM and Solana localnet controllers and UI; relay pool, ads; exchange; most of offline app and trade UI; BasicEscrow.sol; Solana program; EVM tx lifecycle; Sepolia trade script; storage; EVM wallet modules; scripts/recovery; chain-evm reader; payment preflight; most of chain-solana; Solana wallet bridge. 12-29: #336 delta to c4f600ec; #340, #338, #328, #326; parts of #333, #335. 12-30: #344 to #348; #336 delta to 66fe6234; most of #343. Checked, not filed: preflight old block bounded by wall clock; hung RPC reads hold slot by design; Solana 64 tombstones documented; Solana peer ledger, acceptance, settlement planner, SPL, negotiation staged; migration registry empty by design; #336 delivery tracker never prunes 256 entries; sweep clock drift intended; exact Uint8Array guards refuse Buffer but no product caller passes one (also #395, #396). 12-31: #391, #378, #393, #389, #386 (most), #390 (not chacha20), #385, #347; in part #394, #392, #387, #383, #382. 2027-01-01: #418, #411, #410, #415 (not every helper), #395 (not end of wallet.ts), #400 (recovery in part). 2027-01-02: main unchanged. Read for regressions against main and #336 callers: #396, #397, #399, #413, #414, #380 (backup parser in part), #419, #420 (not end of build-evm.mjs); in part #398 (replay only, not acceptance, offchain), #381 (identity, control only), #388 (event only; bytes, nip17, nip59 skimmed). #423: tool-path and flags only, not reviewed. NOT READ: 349 to 377, 379, 384, 401 to 409, 412, 416, 417, 421, 422, 423, 424 to 433 (425 to 433 mostly test-only pbt); 434 to 462 skipped (test-only pbt). Not covered: chain-solana intent; EVM contract acceptance; #339, #324; #336 demo root, Pages, review-model; most tests, docs, workflows; distribution and governance scripts on main outside #345, #348; optional packages except via #338, #344, #346, #347; Solana SPL, transcript, migration, multi-relay in #335, #336; #343 recovery-reference and runtime schemas, backup-inspection projection, UI copy."
   },
   "issues": [
     {
@@ -417,6 +428,19 @@
       "title": "Solana error codes are lost once this PR is merged with #397 to #400",
       "description": "This PR changes failureCode() from an instanceof SolanaFailure check to a lookup in the private FAILURE_CODES map, which only the SolanaFailure constructor fills. PRs #397, #398, #399 and #400 each add a local failLocal() that builds the error with Object.create(SolanaFailure.prototype), so the constructor never runs and the error is never in that map. With both sides merged, failureCode() returns the fallback for every such error. One visible case: parseReservationEntries in #400 throws UNSUPPORTED_VERSION for an intent in an unknown format, and decode() in vaultjournal.ts (line 90 on main) then reports INTEGRITY_FAILURE, so a journal from a newer version looks corrupted. Also, #400's UncertainWrite constructor makes 'name' enumerable, which throws a TypeError after this PR makes 'name' non-configurable. Each PR works alone; found by reading both, not by running a merge.",
       "suggested_fix": "Export one failure factory from codec.ts that registers the code, and use it in #397 to #400 in place of the local failLocal copies. Or let failureCode() also accept an own data 'code' on objects whose prototype chain holds SolanaFailure.prototype. Keep 'name' configurable, and add a test that a failure from reservation.ts keeps its code through failureCode()."
+    },
+    {
+      "id": "duet-7166b2f032",
+      "type": "bug",
+      "severity": "low",
+      "branch": "hardening/sepolia-scripts-20261231",
+      "pr": 419,
+      "date_found": "2027-01-02",
+      "file": "scripts/sepolia/send.mjs",
+      "line": 239,
+      "title": "Sepolia send and deploy lose the transaction hash when the Forge cache clean-up refuses after the broadcast",
+      "description": "On main, clearForgeCache just removes the cache folder. In this PR it throws SCRIPT_NAME_INVALID when contracts/evm/cache or the script folder in it is a symlink (for example a cache kept on another disk) or cannot be inspected. sendAsSeller calls it in the finally block after `forge script --broadcast` and before recordedTransactions reads the hash, and deploy.mjs does the same with DeployBasicEscrow.s.sol. So the transaction can already be sent when the clean-up throws. The outer finally then deletes the temporary broadcast folder, so the hash is gone: trade.mjs keeps the attempt with tx null and reports SCRIPT_NAME_INVALID, and deploy.mjs keeps only its broadcast-unknown guard.",
+      "suggested_fix": "Check that the cache path can be cleaned before starting Forge, and refuse there. After the broadcast, read the recorded transactions first and report a clean-up problem without replacing the send result; use a separate code such as FORGE_CACHE_INVALID."
     }
   ]
 }
