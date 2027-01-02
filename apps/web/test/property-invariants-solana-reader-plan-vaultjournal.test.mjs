@@ -881,7 +881,25 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
       assert.equal((await rFreshDeploy.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: fresh reader rejects deploySlot > slot`);
       assert.equal(cluster.calls.slice(callsBeforeFreshDeploy).filter(c => c.method === 'getBlock').length, 0, `${tag}: deploySlot > slot fails before getBlock`);
     } finally {
+      cluster.handle = null;
       rFreshDeploy.dispose();
+    }
+
+    // Multi-network #deploySlots domain separation: same PROGRAM address pinned independently per networkId!
+    const multiReg = makeRegistry({ extraNetworkId: 'solana-localnet-alt' });
+    const rMultiNet = new SolanaChainReader({ rpc: cluster.rpc, registry: multiReg, timeoutMs: 2_000, now: () => 5_000 });
+    try {
+      cluster.handle = null;
+      assert.equal((await rMultiNet.validateLive(NETWORK_ID, DEPLOYMENT_ID)).ok, true, `${tag}: multi-network reader pins deploySlot=10 for primary network`);
+      const altDeploy20 = account(programDataBytes(20), LOADER_V3_ID);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [acc0, altDeploy20, acc2] } : undefined;
+      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).ok, true, `${tag}: multi-network reader allows independent deploySlot=20 on alt network`);
+      const altDeploy21 = account(programDataBytes(21), LOADER_V3_ID);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [acc0, altDeploy21, acc2] } : undefined;
+      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: multi-network reader rejects changed deploySlot=21 on alt network`);
+    } finally {
+      cluster.handle = null;
+      rMultiNet.dispose();
     }
 
     // #confirm block faults: null block, height > slot, parent >= slot, 2nd getBlock hash/height/parent mismatch!
