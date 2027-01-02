@@ -299,7 +299,7 @@ function makeRegistry(changes = {}) {
     ...changes.deployment,
   };
   const altDeployment = changes.extraDeploymentId
-    ? { ...deployment, id: changes.extraDeploymentId }
+    ? { ...deployment, id: changes.extraDeploymentId, address: changes.extraDeploymentAddress ?? deployment.address }
     : null;
   const altNetwork = changes.extraNetworkId
     ? { ...network, id: changes.extraNetworkId }
@@ -793,7 +793,12 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     cluster.handle = null;
     const callsBeforeFloorCheck = cluster.calls.length;
     const ok410 = await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID);
-    assert.equal(ok410.ok && Object.isFrozen(ok410.value) && ok410.value.height === '410', true, `${tag}: valid validateLive returns frozen SolanaLiveAnchor`);
+    assert.equal(
+      ok410.ok && Object.isFrozen(ok410.value) && ok410.value.height === '410' &&
+        ok410.value.hash === cluster.hashOf(410) && ok410.value.programDataSha256 === PIN,
+      true,
+      `${tag}: valid validateLive returns frozen SolanaLiveAnchor with exact hash & programDataSha256`,
+    );
     const gmaCall = cluster.calls.slice(callsBeforeFloorCheck).find(c => c.method === 'getMultipleAccounts');
     assert.equal(gmaCall.params[1].minContextSlot, 400, `${tag}: failed trailing genesis did not advance floor beyond 400`);
 
@@ -850,10 +855,11 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: length > maximum array refused`);
     assert.equal(ownKeysCalls, 0, `${tag}: length > maximum rejected before Reflect.ownKeys`);
 
-    // checkIdentity faults: non-exec program, wrong program pointer, wrong programData owner/hash/deploySlot > slot, wrong clock slot/negative ts!
+    // checkIdentity faults: non-exec program, wrong program pointer, wrong programData owner/hash/deploySlot > slot, increased & decreased deploySlot, wrong clock slot/negative ts!
     const badPtr = account(programBytes(key('wrong-progdata')), LOADER_V3_ID, { executable: true });
     const badProgDataSlot = account(programDataBytes(411), LOADER_V3_ID);
     const badProgDataChangedDeploy = account(programDataBytes(11), LOADER_V3_ID);
+    const badProgDataDecreasedDeploy = account(programDataBytes(9), LOADER_V3_ID);
     const badProgDataBytes = programDataBytes(10);
     badProgDataBytes[50] ^= 0xff;
     const badProgDataHash = account(badProgDataBytes, LOADER_V3_ID);
@@ -866,6 +872,7 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
       ['program-wrong-ptr', [badPtr, acc1, acc2]],
       ['progdata-deploy-gt-slot', [acc0, badProgDataSlot, acc2]],
       ['progdata-changed-deploy-slot', [acc0, badProgDataChangedDeploy, acc2]],
+      ['progdata-decreased-deploy-slot', [acc0, badProgDataDecreasedDeploy, acc2]],
       ['progdata-wrong-sha', [acc0, badProgDataHash, acc2]],
       ['clock-slot-mismatch', [acc0, acc1, badClockSlot]],
       ['clock-neg-ts', [acc0, acc1, badClockNegTs]],
@@ -885,21 +892,87 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
       rFreshDeploy.dispose();
     }
 
-    // Multi-network #deploySlots domain separation: same PROGRAM address pinned independently per networkId!
-    const multiReg = makeRegistry({ extraNetworkId: 'solana-localnet-alt' });
+    // Multi-network & multi-program #deploySlots + #floors domain separation!
+    const altProgram2 = key('pbt-alt-program-2');
+    const altProgramData2 = base58Encode(findProgramAddress([decodeKey(altProgram2)], decodeKey(LOADER_V3_ID)).address);
+    const altProgAcc2 = account(programBytes(altProgramData2), LOADER_V3_ID, { executable: true });
+    const multiReg = makeRegistry({
+      extraNetworkId: 'solana-localnet-alt',
+      extraDeploymentId: 'escrow-v2',
+      extraDeploymentAddress: altProgram2,
+    });
     const rMultiNet = new SolanaChainReader({ rpc: cluster.rpc, registry: multiReg, timeoutMs: 2_000, now: () => 5_000 });
     try {
       cluster.handle = null;
-      assert.equal((await rMultiNet.validateLive(NETWORK_ID, DEPLOYMENT_ID)).ok, true, `${tag}: multi-network reader pins deploySlot=10 for primary network`);
+      assert.equal((await rMultiNet.validateLive(NETWORK_ID, DEPLOYMENT_ID)).ok, true, `${tag}: multi-network reader pins deploySlot=10 & floor=410 for primary network`);
+      // Distinct program address on the SAME primary network MUST pin deploySlot independently!
+      const altDeploy19 = account(programDataBytes(19), LOADER_V3_ID);
       const altDeploy20 = account(programDataBytes(20), LOADER_V3_ID);
-      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [acc0, altDeploy20, acc2] } : undefined;
-      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).ok, true, `${tag}: multi-network reader allows independent deploySlot=20 on alt network`);
       const altDeploy21 = account(programDataBytes(21), LOADER_V3_ID);
-      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [acc0, altDeploy21, acc2] } : undefined;
-      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: multi-network reader rejects changed deploySlot=21 on alt network`);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [altProgAcc2, altDeploy20, acc2] } : undefined;
+      assert.equal((await rMultiNet.validateLive(NETWORK_ID, 'escrow-v2')).ok, true, `${tag}: same network pins distinct program escrow-v2 at deploySlot=20`);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [altProgAcc2, altDeploy19, acc2] } : undefined;
+      assert.equal((await rMultiNet.validateLive(NETWORK_ID, 'escrow-v2')).error.code, 'INTEGRITY_FAILURE', `${tag}: same network rejects decreased deploySlot=19 on escrow-v2`);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [altProgAcc2, altDeploy21, acc2] } : undefined;
+      assert.equal((await rMultiNet.validateLive(NETWORK_ID, 'escrow-v2')).error.code, 'INTEGRITY_FAILURE', `${tag}: same network rejects increased deploySlot=21 on escrow-v2`);
+      // Distinct network with SAME PROGRAM address MUST pin both #deploySlots (20) AND #floors (300 < primary's 410) independently!
+      const callsBeforeAltNet = cluster.calls.length;
+      const clock300 = account(clockBytes(300, CHAIN_TIME), SYSVAR_OWNER_ID);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 300 }, value: [acc0, altDeploy20, clock300] } : undefined;
+      const altNetRes = await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID);
+      const altNetGma = cluster.calls.slice(callsBeforeAltNet).find(c => c.method === 'getMultipleAccounts');
+      assert.equal(altNetRes.ok && altNetRes.value.height === '300' && !('minContextSlot' in altNetGma.params[1]), true, `${tag}: alt network uses independent floor=300 (no minContextSlot) & deploySlot=20`);
+      const clock299 = account(clockBytes(299, CHAIN_TIME), SYSVAR_OWNER_ID);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 299 }, value: [acc0, altDeploy20, clock299] } : undefined;
+      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: alt network rejects slot=299 < its own floor=300`);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 300 }, value: [acc0, altDeploy19, clock300] } : undefined;
+      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: alt network rejects decreased deploySlot=19`);
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 300 }, value: [acc0, altDeploy21, clock300] } : undefined;
+      assert.equal((await rMultiNet.validateLive('solana-localnet-alt', DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: alt network rejects increased deploySlot=21`);
     } finally {
       cluster.handle = null;
       rMultiNet.dispose();
+    }
+
+    // Post-trailing-genesis abort right before #confirm mutates #deploySlots/#floors MUST throw at context.guard() without poisoning state!
+    const cluster500 = makeCluster(terms, { slot: 500, deploySlot: 20 });
+    const cluster400 = makeCluster(terms, { slot: 400, deploySlot: 10 });
+    const trailIn = deferred();
+    const trailDef = deferred();
+    const guardAc = new AbortController();
+    let trailGenesisCount = 0;
+    let useAlt400 = false;
+    const guardRpc = {
+      request(input) {
+        if (!useAlt400 && input.method === 'getGenesisHash') {
+          trailGenesisCount++;
+          if (trailGenesisCount === 2) {
+            trailDef.promise.then(async () => {
+              await trailDef.promise;
+              guardAc.abort();
+            });
+            trailIn.resolve();
+            return trailDef.promise;
+          }
+        }
+        return (useAlt400 ? cluster400 : cluster500).rpc.request(input);
+      },
+    };
+    const rCancelGuard = new SolanaChainReader({ rpc: guardRpc, registry, timeoutMs: 2_000, now: () => 5_000 });
+    try {
+      const pCancelled = rCancelGuard.validateLive(NETWORK_ID, DEPLOYMENT_ID, guardAc.signal);
+      await trailIn.promise;
+      trailDef.resolve(COMPILED_GENESIS);
+      const resCancelled = await pCancelled;
+      assert.equal(resCancelled.ok === false && resCancelled.error.code === 'CANCELLED', true, `${tag}: abort after trailing getGenesisHash returns CANCELLED`);
+      await trailDef.promise;
+      await trailDef.promise;
+      await trailDef.promise;
+      useAlt400 = true;
+      const resAfterCancel = await rCancelGuard.validateLive(NETWORK_ID, DEPLOYMENT_ID);
+      assert.equal(resAfterCancel.ok && resAfterCancel.value.height === '400', true, `${tag}: cancelled #confirm did not poison #deploySlots or #floors`);
+    } finally {
+      rCancelGuard.dispose();
     }
 
     // #confirm block faults: null block, height > slot, parent >= slot, 2nd getBlock hash/height/parent mismatch!
@@ -959,7 +1032,13 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     const readerZero = new SolanaChainReader({ rpc: clusterZero.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
     try {
       const zRes = await readerZero.validateLive(NETWORK_ID, DEPLOYMENT_ID);
-      assert.equal(zRes.ok && zRes.value.height === '0' && zRes.value.blockHeight === '0' && zRes.value.timestampSeconds === '0', true, `${tag}: slot=0 && parent=0 && time=0 boundary accepted`);
+      assert.equal(
+        zRes.ok && zRes.value.height === '0' && zRes.value.blockHeight === '0' &&
+          zRes.value.timestampSeconds === '0' && zRes.value.hash === clusterZero.hashOf(0) &&
+          zRes.value.programDataSha256 === PIN,
+        true,
+        `${tag}: slot=0 && parent=0 && time=0 boundary accepted with exact hash & programDataSha256`,
+      );
       // First read must NOT pass minContextSlot!
       const zGma = clusterZero.calls.find(c => c.method === 'getMultipleAccounts');
       assert.equal('minContextSlot' in zGma.params[1], false, `${tag}: initial read before floor omits minContextSlot`);
@@ -1020,15 +1099,18 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await natReader.read(bindingOf(natTerms), req(-1, 0), natTerms)).error.code, 'INVALID_INPUT', `${tag}: negative requestSequence -> INVALID_INPUT`);
     assert.equal((await natReader.read(bindingOf(natTerms), req(1.5, 0), natTerms)).error.code, 'INVALID_INPUT', `${tag}: float requestSequence -> INVALID_INPUT`);
 
-    // Absent escrow -> occupant 'none', payout 'not-applicable', deeply frozen branded snapshot!
+    // Absent escrow -> occupant 'none', payout 'not-applicable', deeply frozen branded snapshot with exact anchor hash & PIN!
     const absentRes = await natReader.read(bindingOf(natTerms), req(1), natTerms);
     assert.equal(
       absentRes.ok && isSolanaEscrowSnapshot(absentRes.value) &&
         Object.isFrozen(absentRes.value) && Object.isFrozen(absentRes.value.observation) &&
         Object.isFrozen(absentRes.value.live) && absentRes.value.occupant === 'none' &&
+        absentRes.value.live.hash === natCluster.hashOf(natCluster.slot) &&
+        absentRes.value.live.programDataSha256 === PIN &&
+        absentRes.value.observation.anchor.hash === natCluster.hashOf(natCluster.slot) &&
         absentRes.value.escrow === null && absentRes.value.custody === null && absentRes.value.payout === 'not-applicable',
       true,
-      `${tag}: absent native escrow read ok & deeply frozen`,
+      `${tag}: absent native escrow read ok, exact hash/PIN & deeply frozen`,
     );
     assert.equal(isSolanaEscrowSnapshot({ ...absentRes.value }), false, `${tag}: cloned snapshot not branded`);
     assert.equal(isSolanaEscrowSnapshot(null), false, `${tag}: null not branded`);
