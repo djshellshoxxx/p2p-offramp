@@ -110,6 +110,7 @@ import {
   createLocalNobleNostrProvider,
   createSeal,
   createUnsignedEvent,
+  signEvent,
 } from '../../../packages/nostr-crypto/index.ts';
 import {
   EncryptedBackupService,
@@ -163,7 +164,12 @@ import {
 } from '../../../packages/chain-solana/src/plan.ts';
 import { SolanaChainReader } from '../../../packages/chain-solana/src/reader.ts';
 import { bindTrade } from '../../../packages/chain-solana/src/bind.ts';
-import { buildFundNative } from '../../../packages/chain-solana/src/instructions.ts';
+import {
+  buildFundNative,
+  buildPayout,
+  buildRefund,
+  buildRelease,
+} from '../../../packages/chain-solana/src/instructions.ts';
 import { compileLegacyMessage } from '../../../packages/chain-solana/src/message.ts';
 import { SolanaVaultJournal } from '../../../packages/chain-solana/src/vaultjournal.ts';
 import { connectWalletRole } from '../../../packages/chain-solana/src/wallet.ts';
@@ -395,6 +401,23 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
     assert.equal(parsed.type, envEntry.type, `${tag} carrier=${envEntry.type}: envelope type preserved`);
     assert.ok(parsePeerAcceptanceWire(parsed.body.acceptance) !== null, `${tag} carrier=${envEntry.type}: nested wire acceptance valid`);
     assert.ok(parsePeerAcceptanceBinding(parsed.body.acceptance.binding) !== null, `${tag} carrier=${envEntry.type}: nested binding valid`);
+    // Negative parseEnvelopeV2 checks: v1 downgrade & mismatched binding.termsHash!
+    const rawObj = JSON.parse(envEntry.text);
+    assert.equal(parseEnvelopeV2(JSON.stringify({ ...rawObj, v: 1 })), null, `${tag} carrier=${envEntry.type}: parseEnvelopeV2 refuses v1 downgrade`);
+    assert.equal(
+      parseEnvelopeV2(JSON.stringify({
+        ...rawObj,
+        body: {
+          ...rawObj.body,
+          acceptance: {
+            ...rawObj.body.acceptance,
+            binding: { ...rawObj.body.acceptance.binding, termsHash: randHex(rng, 32) },
+          },
+        },
+      })),
+      null,
+      `${tag} carrier=${envEntry.type}: parseEnvelopeV2 refuses mismatched binding.termsHash`,
+    );
   }
 
   // Negative checks on exchange peer-acceptance parser (distinct messaging keys, uppercase hex, bad binding version)!
@@ -429,20 +452,39 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
 
   const resolvedDomain = resolvePeerDomain(registry, v2Fixture.terms);
   assert.deepEqual({ ...resolvedDomain }, v2Fixture.domain, `${tag}: resolvePeerDomain derives exact EIP-712 domain from local registry`);
+  // resolvePeerDomain refuses upgradeable deployments & non-EVM networks!
+  const upgradeableRegistry = {
+    network: id => registry.network(id),
+    deployment: (nid, did) => {
+      const d = registry.deployment(nid, did);
+      return d ? { ...d, runtime: { ...d.runtime, upgradeable: true } } : undefined;
+    },
+  };
+  assert.equal(resolvePeerDomain(upgradeableRegistry, v2Fixture.terms), null, `${tag}: resolvePeerDomain refuses upgradeable deployment`);
+  const nonEvmRegistry = {
+    network: id => {
+      const n = registry.network(id);
+      return n ? { ...n, chain: 'solana' } : undefined;
+    },
+    deployment: (nid, did) => registry.deployment(nid, did),
+  };
+  assert.equal(resolvePeerDomain(nonEvmRegistry, v2Fixture.terms), null, `${tag}: resolvePeerDomain refuses non-EVM network`);
+
   const sellerStmt = v2Fixture.statements[0];
   const buyerStmt = v2Fixture.statements[1];
+  const offlineCtx = {
+    role: 'seller',
+    ownMessagingKey: v2Fixture.messagingKeys.seller,
+    counterpartyMessagingKey: v2Fixture.messagingKeys.buyer,
+    nowSeconds: '1699990000',
+    envelopeExpiresAtSeconds: '1699994000',
+  };
 
   const offlineSellerOk = verifyEoaPeerAcceptance(
     registry,
     v2Fixture.domain,
     v2Fixture.terms,
-    {
-      role: 'seller',
-      ownMessagingKey: v2Fixture.messagingKeys.seller,
-      counterpartyMessagingKey: v2Fixture.messagingKeys.buyer,
-      nowSeconds: '1699990000',
-      envelopeExpiresAtSeconds: '1699994000',
-    },
+    offlineCtx,
     {
       binding: sellerStmt.binding,
       termsSignature: hexToBytes(sellerStmt.termsSignature),
@@ -454,38 +496,86 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
   assert.equal(offlineSellerOk.economicPreparationAllowed, false, `${tag}: offline verification marks economicPreparationAllowed=false`);
   assert.equal(offlineSellerOk.effectiveNotAfterSeconds, '1699994000', `${tag}: effectiveNotAfterSeconds clamps to earliest deadline`);
 
-  // Caller supplying wrong domain vs registry MUST return null (never trust caller domain)!
-  const wrongDomainOffline = verifyEoaPeerAcceptance(
-    registry,
-    { ...v2Fixture.domain, chainId: '1' },
-    v2Fixture.terms,
-    {
-      role: 'seller',
-      ownMessagingKey: v2Fixture.messagingKeys.seller,
-      counterpartyMessagingKey: v2Fixture.messagingKeys.buyer,
-      nowSeconds: '1699990000',
-      envelopeExpiresAtSeconds: '1699994000',
-    },
-    {
+  // Unshadowed registry-domain mismatch check (HIGH-2): sign a genuinely valid proof under spoofed chainId='1'!
+  // Verify it FAILS against 31337 registry AND SUCCEEDS against a matching chainId='1' registry!
+  const spoofPriv = randBytes(rng, 32);
+  spoofPriv[0] = (spoofPriv[0] & 0x7f) | 0x05;
+  const spoofAddr = evmAddressFromPrivKey(spoofPriv);
+  const spoofTerms = { ...v2Fixture.terms, seller: spoofAddr };
+  const domainChain1 = { ...v2Fixture.domain, chainId: '1' };
+  const spoofTermsHash1 = evmTermsHash(domainChain1, spoofTerms);
+  const spoofBinding1 = {
+    v: 1,
+    termsHash: spoofTermsHash1,
+    role: 'seller',
+    account: spoofAddr,
+    ownMessagingKey: v2Fixture.messagingKeys.seller,
+    counterpartyMessagingKey: v2Fixture.messagingKeys.buyer,
+    notAfterSeconds: '1699995000',
+  };
+  const spoofProof1 = {
+    binding: spoofBinding1,
+    termsSignature: signEoaLowS(spoofTermsHash1, spoofPriv),
+    bindingSignature: signEoaLowS(peerAcceptanceHash(domainChain1, spoofBinding1), spoofPriv),
+  };
+  const registryChain1 = makeEvmRegistry({
+    networkId: spoofTerms.networkId,
+    deploymentId: spoofTerms.deploymentId,
+    chainId: '1',
+    genesisHash,
+    escrowAddress: v2Fixture.domain.verifyingContract,
+    escrowCodeHex,
+  });
+  assert.ok(
+    verifyEoaPeerAcceptance(registryChain1, domainChain1, spoofTerms, offlineCtx, spoofProof1) !== null,
+    `${tag}: positive control confirms spoofProof1 is cryptographically valid under chainId=1`,
+  );
+  assert.equal(
+    verifyEoaPeerAcceptance(registry, domainChain1, spoofTerms, offlineCtx, spoofProof1),
+    null,
+    `${tag}: unshadowed verifyEoaPeerAcceptance refuses valid chainId=1 proof against chainId=31337 registry`,
+  );
+
+  // Unshadowed forged EOA signature checks (HIGH-5): wrong signer's valid low-s 65-byte sig on terms OR binding -> null!
+  const wrongKeyTermsSig = signEoaLowS(v2Fixture.termsHash, spoofPriv);
+  const wrongKeyBindSig = signEoaLowS(peerAcceptanceHash(v2Fixture.domain, sellerStmt.binding), spoofPriv);
+  assert.equal(
+    verifyEoaPeerAcceptance(registry, v2Fixture.domain, v2Fixture.terms, offlineCtx, {
+      binding: sellerStmt.binding,
+      termsSignature: wrongKeyTermsSig,
+      bindingSignature: hexToBytes(sellerStmt.bindingSignature),
+    }),
+    null,
+    `${tag}: offline verifyEoaPeerAcceptance refuses forged termsSignature`,
+  );
+  assert.equal(
+    verifyEoaPeerAcceptance(registry, v2Fixture.domain, v2Fixture.terms, offlineCtx, {
       binding: sellerStmt.binding,
       termsSignature: hexToBytes(sellerStmt.termsSignature),
-      bindingSignature: hexToBytes(sellerStmt.bindingSignature),
-    },
+      bindingSignature: wrongKeyBindSig,
+    }),
+    null,
+    `${tag}: offline verifyEoaPeerAcceptance refuses forged bindingSignature`,
   );
-  assert.equal(wrongDomainOffline, null, `${tag}: verifyEoaPeerAcceptance refuses caller domain mismatching registry`);
+
+  // Unshadowed binding.account !== terms[role] check (MEDIUM-4): valid sigs by spoofAddr while terms.seller !== spoofAddr -> null!
+  const mismatchedAcctBinding = { ...sellerStmt.binding, account: spoofAddr };
+  assert.equal(
+    verifyEoaPeerAcceptance(registry, v2Fixture.domain, v2Fixture.terms, offlineCtx, {
+      binding: mismatchedAcctBinding,
+      termsSignature: signEoaLowS(v2Fixture.termsHash, spoofPriv),
+      bindingSignature: signEoaLowS(peerAcceptanceHash(v2Fixture.domain, mismatchedAcctBinding), spoofPriv),
+    }),
+    null,
+    `${tag}: offline verifyEoaPeerAcceptance refuses valid sigs when binding.account !== terms[role]`,
+  );
 
   // Expired at exact effective deadline boundary (now === deadline) MUST return null!
   const expiredOffline = verifyEoaPeerAcceptance(
     registry,
     v2Fixture.domain,
     v2Fixture.terms,
-    {
-      role: 'seller',
-      ownMessagingKey: v2Fixture.messagingKeys.seller,
-      counterpartyMessagingKey: v2Fixture.messagingKeys.buyer,
-      nowSeconds: '1699994000',
-      envelopeExpiresAtSeconds: '1699994000',
-    },
+    { ...offlineCtx, nowSeconds: '1699994000' },
     {
       binding: sellerStmt.binding,
       termsSignature: hexToBytes(sellerStmt.termsSignature),
@@ -504,6 +594,9 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
   const anchorHash = `0x${randHex(rng, 32)}`;
   const nowSec = 1_699_990_000;
   const contractWalletCode = '0x60806040526004361061001c5700';
+  let peerBlockReads = 0;
+  let peerWalletCodeReads = 0;
+  const ethCallsObserved = [];
   const rpcState = {
     chainIdHex: '0x7a69',
     genesisHash,
@@ -516,6 +609,8 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       [v2Fixture.terms.buyer, '0x'],
     ]),
     erc1271Return: ERC1271_MAGIC,
+    reorgRepeatedBlock: false,
+    mutateSecondWalletCode: false,
   };
 
   const rpcRequest = async ({ method, params = [] }) => {
@@ -527,14 +622,19 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
         if (tagArg === '0x0') {
           return { number: '0x0', hash: rpcState.genesisHash, timestamp: '0x1' };
         }
-        return { number: rpcState.blockNumberHex, hash: rpcState.blockHash, timestamp: rpcState.blockTimestampHex };
+        peerBlockReads++;
+        const hash = rpcState.reorgRepeatedBlock && peerBlockReads >= 2 ? `0x${'dd'.repeat(32)}` : rpcState.blockHash;
+        return { number: rpcState.blockNumberHex, hash, timestamp: rpcState.blockTimestampHex };
       }
       case 'eth_getCode': {
         const target = String(params[0]).toLowerCase();
         if (target === v2Fixture.domain.verifyingContract) return rpcState.escrowCode;
+        peerWalletCodeReads++;
+        if (rpcState.mutateSecondWalletCode && peerWalletCodeReads >= 2) return '0x6000';
         return rpcState.accountCodeByAddr.get(target) ?? '0x';
       }
       case 'eth_call':
+        ethCallsObserved.push(params);
         return rpcState.erc1271Return;
       default:
         throw new Error(`unexpected rpc ${method}`);
@@ -572,13 +672,31 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
         ...overrides,
       });
 
-      // (a) EOA happy path -> minted WeakSet evidence!
+      // (a) EOA happy path -> minted WeakSet evidence + forged EOA sig rejection (HIGH-5)!
       const verifiedSeller = await ports.verifier.verify(makeReq(sellerStmt));
       assert.equal(verifiedSeller.ok, true, `${tag}: EOA seller statement verifies`);
       assert.equal(verifiedSeller.value.scheme, 'eoa', `${tag}: empty-code account classified as eoa`);
       assert.equal(verifiedSeller.value.walletCodeKeccak256, null, `${tag}: EOA walletCodeKeccak256 === null`);
       assert.equal(verifiedSeller.value.economicPreparationAllowed, false, `${tag}: evidence economicPreparationAllowed === false`);
       assert.equal(isPeerAcceptanceEvidence(verifiedSeller.value), true, `${tag}: minted evidence recognized by WeakSet brand`);
+
+      const forgedPortTerms = await ports.verifier.verify(makeReq(sellerStmt, {
+        acceptance: {
+          binding: sellerStmt.binding,
+          termsSignature: `0x${toHex(wrongKeyTermsSig)}`,
+          bindingSignature: sellerStmt.bindingSignature,
+        },
+      }));
+      assert.equal(forgedPortTerms.ok === false && forgedPortTerms.code === 'UNAUTHORIZED', true, `${tag}: verifier refuses forged EOA termsSignature with UNAUTHORIZED`);
+
+      const forgedPortBind = await ports.verifier.verify(makeReq(sellerStmt, {
+        acceptance: {
+          binding: sellerStmt.binding,
+          termsSignature: sellerStmt.termsSignature,
+          bindingSignature: `0x${toHex(wrongKeyBindSig)}`,
+        },
+      }));
+      assert.equal(forgedPortBind.ok === false && forgedPortBind.code === 'UNAUTHORIZED', true, `${tag}: verifier refuses forged EOA bindingSignature with UNAUTHORIZED`);
 
       // Unminted structural clone MUST be refused by replay.admit with INVALID_INPUT!
       const scope = {
@@ -594,7 +712,7 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       const forgedAdmit = await ports.replay.admit(forgedEvidence, scope);
       assert.equal(forgedAdmit.ok === false && forgedAdmit.code === 'INVALID_INPUT', true, `${tag}: replay.admit refuses unminted evidence clone`);
 
-      // (b) Durable replay admission: recorded -> duplicate -> buyer recorded -> conflict on different binding -> tombstone -> TOMBSTONED!
+      // (b) Durable replay admission: recorded -> duplicate -> conflict -> tombstone -> TOMBSTONED!
       const admit1 = await ports.replay.admit(verifiedSeller.value, scope);
       assert.equal(admit1.ok && admit1.value.status === 'recorded', true, `${tag}: first seller admission recorded`);
       const admitDup = await ports.replay.admit(verifiedSeller.value, scope);
@@ -663,7 +781,9 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       const blockedByTomb = await ports.replay.admit(verifiedBuyer.value, scope);
       assert.equal(blockedByTomb.ok === false && blockedByTomb.code === 'TOMBSTONED', true, `${tag}: post-tombstone admission refused with TOMBSTONED`);
 
-      // (c) ERC-1271 contract wallet happy path + bad magic refusal!
+      // (c) ERC-1271 contract wallet happy path + eth_call payload/pin check + bad magic + 2nd-getCode TOCTOU!
+      ethCallsObserved.length = 0;
+      peerWalletCodeReads = 0;
       rpcState.accountCodeByAddr.set(v2Fixture.terms.buyer, contractWalletCode);
       const erc1271Ok = await ports.verifier.verify(makeReq(buyerStmt));
       assert.equal(erc1271Ok.ok && erc1271Ok.value.scheme === 'erc1271', true, `${tag}: deployed contract wallet verified via ERC-1271`);
@@ -672,12 +792,33 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
         toHex(keccak256(hexToBytes(contractWalletCode))),
         `${tag}: ERC-1271 evidence pins exact walletCodeKeccak256`,
       );
+      assert.equal(ethCallsObserved.length, 2, `${tag}: ERC-1271 invokes isValidSignature twice (termsHash & bindingHash)`);
+      assert.equal(
+        ethCallsObserved[0][0].to === v2Fixture.terms.buyer &&
+          ethCallsObserved[0][0].data.startsWith(`0x1626ba7e${v2Fixture.termsHash}`) &&
+          ethCallsObserved[0][0].gas === '0x186a0',
+        true,
+        `${tag}: first ERC-1271 eth_call sends exact isValidSignature(termsHash) with pinned gas`,
+      );
+      assert.deepEqual(
+        ethCallsObserved[0][1],
+        { blockHash: anchorHash, requireCanonical: true },
+        `${tag}: ERC-1271 eth_call pins EIP-1898 canonical blockHash`,
+      );
+
       rpcState.erc1271Return = '0x' + '00'.repeat(32);
       const erc1271Bad = await ports.verifier.verify(makeReq(buyerStmt));
       assert.equal(erc1271Bad.ok === false && erc1271Bad.code === 'UNAUTHORIZED', true, `${tag}: non-magic ERC-1271 return refused UNAUTHORIZED`);
       rpcState.erc1271Return = ERC1271_MAGIC;
 
-      // (d) D1 mandatory account-class refusals: EIP-7702 delegated, EIP-3541 0xef reserved, ERC-6492 counterfactual!
+      peerWalletCodeReads = 0;
+      rpcState.mutateSecondWalletCode = true;
+      const erc1271Toctou = await ports.verifier.verify(makeReq(buyerStmt));
+      assert.equal(erc1271Toctou.ok === false && erc1271Toctou.code === 'INTEGRITY_FAILURE', true, `${tag}: ERC-1271 2nd eth_getCode mutation fails INTEGRITY_FAILURE`);
+      rpcState.mutateSecondWalletCode = false;
+
+      // (d) D1 mandatory account-class refusals: EIP-7702 delegated, EIP-3541 0xef reserved,
+      //     AND unshadowed 64-byte non-ERC-6492 vs 65-byte ERC-6492 suffix checks (HIGH-3)!
       rpcState.accountCodeByAddr.set(v2Fixture.terms.buyer, `${EIP7702_DESIGNATOR_PREFIX}${'11'.repeat(20)}`);
       const eip7702Res = await ports.verifier.verify(makeReq(buyerStmt));
       assert.equal(
@@ -695,20 +836,29 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       );
 
       rpcState.accountCodeByAddr.set(v2Fixture.terms.buyer, '0x');
+      // 65-byte signature ending in 32-byte ERC6492_SUFFIX -> passes length===65, ONLY .endsWith(ERC6492_SUFFIX) refuses!
+      const sig65With6492 = `0x${'ab'.repeat(33)}${ERC6492_SUFFIX}`;
+      assert.equal(hexToBytes(sig65With6492).length, 65, `${tag}: 65-byte ERC-6492 vector has exact length 65`);
       const erc6492Res = await ports.verifier.verify(makeReq(buyerStmt, {
-        acceptance: {
-          binding: buyerStmt.binding,
-          termsSignature: `0x${'ab'.repeat(32)}${ERC6492_SUFFIX}`,
-          bindingSignature: buyerStmt.bindingSignature,
-        },
+        acceptance: { binding: buyerStmt.binding, termsSignature: sig65With6492, bindingSignature: buyerStmt.bindingSignature },
       }));
       assert.equal(
         erc6492Res.ok === false && erc6492Res.code === 'UNSUPPORTED' && erc6492Res.reason === 'counterfactual-or-undeployed',
         true,
-        `${tag}: ERC-6492 wrapper on empty-code account refused UNSUPPORTED/counterfactual-or-undeployed`,
+        `${tag}: unshadowed 65-byte ERC-6492 wrapper refused UNSUPPORTED/counterfactual-or-undeployed`,
+      );
+      // 64-byte signature WITHOUT ERC6492_SUFFIX -> ONLY length !== 65 refuses!
+      const sig64Plain = `0x${'ab'.repeat(64)}`;
+      const non65Res = await ports.verifier.verify(makeReq(buyerStmt, {
+        acceptance: { binding: buyerStmt.binding, termsSignature: sig64Plain, bindingSignature: buyerStmt.bindingSignature },
+      }));
+      assert.equal(
+        non65Res.ok === false && non65Res.code === 'UNSUPPORTED' && non65Res.reason === 'counterfactual-or-undeployed',
+        true,
+        `${tag}: unshadowed non-65-byte EOA signature refused UNSUPPORTED/counterfactual-or-undeployed`,
       );
 
-      // (e) Anchor age/future bounds, escrow code hash mismatch, reviewed chainId/termsHash mismatches!
+      // (e) Anchor age/future/chain-time-expiry bounds, repeated-block reorg, RPC chainId/genesis, escrow code, reviewed mismatches!
       rpcState.blockTimestampHex = `0x${(nowSec - PEER_VERIFIER_LIMITS.maxAnchorAgeSeconds - 1).toString(16)}`;
       const staleRes = await ports.verifier.verify(makeReq(sellerStmt));
       assert.equal(staleRes.ok === false && staleRes.code === 'UNAVAILABLE' && staleRes.reason === 'stale-block', true, `${tag}: stale anchor block refused UNAVAILABLE/stale-block`);
@@ -716,7 +866,32 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       rpcState.blockTimestampHex = `0x${(nowSec + PEER_VERIFIER_LIMITS.maxAnchorFutureSeconds + 1).toString(16)}`;
       const futureRes = await ports.verifier.verify(makeReq(sellerStmt));
       assert.equal(futureRes.ok === false && futureRes.code === 'UNAVAILABLE' && futureRes.reason === 'future-block', true, `${tag}: future anchor block refused UNAVAILABLE/future-block`);
+
+      // Anchor chain time >= deadline while local now < deadline and anchor within future-skew bound -> EXPIRED!
+      const sellerDeadline = Number(sellerStmt.binding.notAfterSeconds);
+      rpcState.blockTimestampHex = `0x${sellerDeadline.toString(16)}`;
+      const chainExpiredRes = await ports.verifier.verify(makeReq(sellerStmt, {
+        nowSeconds: sellerDeadline - 10,
+        envelopeExpiresAtSeconds: sellerDeadline + 60,
+      }));
+      assert.equal(chainExpiredRes.ok === false && chainExpiredRes.code === 'EXPIRED', true, `${tag}: anchor.timestamp >= deadline fails EXPIRED`);
       rpcState.blockTimestampHex = `0x${(nowSec - 10).toString(16)}`;
+
+      peerBlockReads = 0;
+      rpcState.reorgRepeatedBlock = true;
+      const reorgRes = await ports.verifier.verify(makeReq(sellerStmt));
+      assert.equal(reorgRes.ok === false && reorgRes.code === 'INTEGRITY_FAILURE', true, `${tag}: repeated-block reorg fails INTEGRITY_FAILURE`);
+      rpcState.reorgRepeatedBlock = false;
+
+      rpcState.chainIdHex = '0x1';
+      const rpcWrongChain = await ports.verifier.verify(makeReq(sellerStmt));
+      assert.equal(rpcWrongChain.ok === false && rpcWrongChain.code === 'WRONG_CHAIN', true, `${tag}: RPC eth_chainId mismatch fails WRONG_CHAIN`);
+      rpcState.chainIdHex = '0x7a69';
+
+      rpcState.genesisHash = `0x${'ee'.repeat(32)}`;
+      const rpcWrongGenesis = await ports.verifier.verify(makeReq(sellerStmt));
+      assert.equal(rpcWrongGenesis.ok === false && rpcWrongGenesis.code === 'WRONG_CHAIN', true, `${tag}: RPC genesisHash mismatch fails WRONG_CHAIN`);
+      rpcState.genesisHash = genesisHash;
 
       rpcState.escrowCode = '0x6000';
       const badEscrowCode = await ports.verifier.verify(makeReq(sellerStmt));
@@ -812,9 +987,14 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
   let currentOk = true;
   let walletGetCodeCount = 0;
   let blockReadCount = 0;
+  let chainIdReadCount = 0;
+  let genesisReadCount = 0;
+  let lastEthCallParams = null;
   const rpcCfg = {
     chainIdHex: '0x7a69',
+    secondChainIdHex: '0x7a69',
     genesisHash,
+    secondGenesisHash: genesisHash,
     anchorHash,
     escrowCode: escrowCodeHex,
     walletCode1: walletCodeHex,
@@ -822,6 +1002,7 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
     erc1271Return: ERC1271_MAGIC,
     reorgSecondBlock: false,
     mutateRegistryMidFlight: false,
+    clockDeltaOnChainId: 0,
   };
 
   const proxyRegistry = {
@@ -835,9 +1016,19 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
     timeoutMs: 5_000,
     isCurrent: () => currentOk,
     request: async ({ method, params = [] }) => {
-      if (method === 'eth_chainId') return rpcCfg.chainIdHex;
+      if (method === 'eth_chainId') {
+        chainIdReadCount++;
+        if (chainIdReadCount === 1 && rpcCfg.clockDeltaOnChainId !== 0) {
+          monoMs += rpcCfg.clockDeltaOnChainId;
+        }
+        return chainIdReadCount === 1 ? rpcCfg.chainIdHex : rpcCfg.secondChainIdHex;
+      }
       if (method === 'eth_getBlockByNumber') {
-        if (params[0] === '0x0') return { number: '0x0', hash: rpcCfg.genesisHash, timestamp: '0x1' };
+        if (params[0] === '0x0') {
+          genesisReadCount++;
+          const gHash = genesisReadCount === 1 ? rpcCfg.genesisHash : rpcCfg.secondGenesisHash;
+          return { number: '0x0', hash: gHash, timestamp: '0x1' };
+        }
         blockReadCount++;
         const hash = blockReadCount >= 2 && rpcCfg.reorgSecondBlock ? `0x${'ff'.repeat(32)}` : rpcCfg.anchorHash;
         return { number: '0x10', hash, timestamp: '0x6553f100' };
@@ -858,7 +1049,10 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
         }
         return walletGetCodeCount === 1 ? rpcCfg.walletCode1 : rpcCfg.walletCode2;
       }
-      if (method === 'eth_call') return rpcCfg.erc1271Return;
+      if (method === 'eth_call') {
+        lastEthCallParams = params;
+        return rpcCfg.erc1271Return;
+      }
       throw new Error(`unexpected ${method}`);
     },
   });
@@ -873,21 +1067,28 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
   });
 
   const resetCounters = () => {
+    monoMs = 1_000;
     walletGetCodeCount = 0;
     blockReadCount = 0;
+    chainIdReadCount = 0;
+    genesisReadCount = 0;
+    lastEthCallParams = null;
     currentOk = true;
     rpcCfg.chainIdHex = '0x7a69';
+    rpcCfg.secondChainIdHex = '0x7a69';
     rpcCfg.genesisHash = genesisHash;
+    rpcCfg.secondGenesisHash = genesisHash;
     rpcCfg.escrowCode = escrowCodeHex;
     rpcCfg.walletCode1 = walletCodeHex;
     rpcCfg.walletCode2 = walletCodeHex;
     rpcCfg.erc1271Return = ERC1271_MAGIC;
     rpcCfg.reorgSecondBlock = false;
     rpcCfg.mutateRegistryMidFlight = false;
+    rpcCfg.clockDeltaOnChainId = 0;
   };
 
   try {
-    // 1. Happy path -> frozen non-authoritative observation with exact anchor & walletCodeKeccak256!
+    // 1. Happy path -> frozen non-authoritative observation + exact eth_call payload & EIP-1898 pin!
     resetCounters();
     const okRes = await verifier.verify(baseInput());
     assert.equal(okRes.ok, true, `${tag}: EIP-1271 contract acceptance succeeds`);
@@ -908,27 +1109,64 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
       `${tag}: observation returns exact non-authoritative EIP-1271 fields`,
     );
     assert.equal(Object.isFrozen(okRes.value), true, `${tag}: observation is frozen`);
+    assert.ok(lastEthCallParams !== null, `${tag}: eth_call invoked during EIP-1271 verification`);
+    assert.equal(
+      lastEthCallParams[0].to === v2Fixture.terms.seller &&
+        lastEthCallParams[0].data.startsWith(`0x1626ba7e${v2Fixture.termsHash}`) &&
+        lastEthCallParams[0].gas === '0x186a0',
+      true,
+      `${tag}: eth_call sends exact isValidSignature(bytes32,bytes) selector, digest, and gas cap`,
+    );
+    assert.deepEqual(
+      lastEthCallParams[1],
+      { blockHash: anchorHash, requireCanonical: true },
+      `${tag}: eth_call pins canonical EIP-1898 blockHash`,
+    );
 
-    // 2. Input & limit refusals (wrong walletAccount, oversized > 4096B sig, empty sig, pre-aborted signal)!
+    // 2. Input & limit refusals (wrong walletAccount, empty sig, oversized > 4096B sig, domain vs registry, pre-aborted signal)!
     const badAcct = await verifier.verify({ ...baseInput(), walletAccount: v2Fixture.terms.buyer });
     assert.equal(badAcct.ok === false && badAcct.error.code === 'INVALID_INPUT', true, `${tag}: mismatched walletAccount fails INVALID_INPUT`);
+    const emptySig = await verifier.verify({ ...baseInput(), signature: new Uint8Array(0) });
+    assert.equal(emptySig.ok === false && emptySig.error.code === 'LIMIT_EXCEEDED', true, `${tag}: empty 0-byte signature fails LIMIT_EXCEEDED`);
     const hugeSig = await verifier.verify({ ...baseInput(), signature: new Uint8Array(CONTRACT_ACCEPTANCE_LIMITS.signatureBytes + 1) });
     assert.equal(hugeSig.ok === false && hugeSig.error.code === 'LIMIT_EXCEEDED', true, `${tag}: >4096B signature fails LIMIT_EXCEEDED`);
+    const domainMismatch = await verifier.verify({ ...baseInput(), domain: { ...v2Fixture.domain, chainId: '1' } });
+    assert.equal(domainMismatch.ok === false && domainMismatch.error.code === 'WRONG_CHAIN', true, `${tag}: caller domain mismatching registry fails WRONG_CHAIN`);
     const ac = new AbortController();
     ac.abort();
     const aborted = await verifier.verify(baseInput(), ac.signal);
     assert.equal(aborted.ok === false && aborted.error.code === 'CANCELLED', true, `${tag}: pre-aborted signal fails CANCELLED`);
 
-    // 3. RPC & security fault injections!
+    // 3. Monotonic clock & RPC security fault injections!
+    resetCounters();
+    rpcCfg.clockDeltaOnChainId = -1;
+    const backwardClock = await verifier.verify(baseInput());
+    assert.equal(backwardClock.ok === false && backwardClock.error.code === 'UNAVAILABLE', true, `${tag}: backward monotonic clock fails UNAVAILABLE`);
+
+    resetCounters();
+    rpcCfg.clockDeltaOnChainId = 5_000;
+    const timedOut = await verifier.verify(baseInput());
+    assert.equal(timedOut.ok === false && timedOut.error.code === 'TIMEOUT', true, `${tag}: elapsed monotonic clock >= timeoutMs fails TIMEOUT`);
+
     resetCounters();
     rpcCfg.chainIdHex = '0x1';
     const wrongChain = await verifier.verify(baseInput());
-    assert.equal(wrongChain.ok === false && wrongChain.error.code === 'WRONG_CHAIN', true, `${tag}: wrong eth_chainId fails WRONG_CHAIN`);
+    assert.equal(wrongChain.ok === false && wrongChain.error.code === 'WRONG_CHAIN', true, `${tag}: initial wrong eth_chainId fails WRONG_CHAIN`);
+
+    resetCounters();
+    rpcCfg.secondChainIdHex = '0x1';
+    const finalChainDrift = await verifier.verify(baseInput());
+    assert.equal(finalChainDrift.ok === false && finalChainDrift.error.code === 'WRONG_CHAIN', true, `${tag}: final eth_chainId recheck drift fails WRONG_CHAIN`);
 
     resetCounters();
     rpcCfg.genesisHash = `0x${'ee'.repeat(32)}`;
     const wrongGenesis = await verifier.verify(baseInput());
-    assert.equal(wrongGenesis.ok === false && wrongGenesis.error.code === 'WRONG_CHAIN', true, `${tag}: wrong genesis hash fails WRONG_CHAIN`);
+    assert.equal(wrongGenesis.ok === false && wrongGenesis.error.code === 'WRONG_CHAIN', true, `${tag}: initial wrong genesis hash fails WRONG_CHAIN`);
+
+    resetCounters();
+    rpcCfg.secondGenesisHash = `0x${'ee'.repeat(32)}`;
+    const finalGenesisDrift = await verifier.verify(baseInput());
+    assert.equal(finalGenesisDrift.ok === false && finalGenesisDrift.error.code === 'WRONG_CHAIN', true, `${tag}: final genesis recheck drift fails WRONG_CHAIN`);
 
     resetCounters();
     rpcCfg.escrowCode = '0x6000';
@@ -977,7 +1215,11 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   const rng = mulberry32(seed);
   const tag = `seed=0x${seed.toString(16)} tag=cross-layer-evm-escrow-submit`;
 
-  // 1. Independently derive canonical Solidity ABI signatures from contracts/evm/abi/BasicEscrow.json!
+  // 1. Independently derive canonical Solidity ABI signatures & keccak256 selectors/topics from BasicEscrow.json (kills circular oracle)!
+  const indepSelector = sig => toHex(keccak256(ENC.encode(sig)).subarray(0, 4));
+  const indepTopic = sig => toHex(keccak256(ENC.encode(sig)));
+  assert.equal(selectorOf(FUNCTION_SIGNATURES.approve), '095ea7b3', `${tag}: approve selector matches ERC-20 standard 095ea7b3`);
+  assert.equal(selectorOf(FUNCTION_SIGNATURES.balanceOf), '70a08231', `${tag}: balanceOf selector matches ERC-20 standard 70a08231`);
   const abi = JSON.parse(await readFile(resolve(ROOT, 'contracts/evm/abi/BasicEscrow.json'), 'utf8'));
   const formatParamType = param => {
     if (param.type.startsWith('tuple')) {
@@ -993,13 +1235,19 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
     }
   }
   for (const fnName of ['fundNative', 'fundToken', 'release', 'refund', 'withdraw', 'tradeIdOf', 'getTrade', 'pendingWithdrawals']) {
-    assert.equal(FUNCTION_SIGNATURES[fnName], abiByKind.function.get(fnName), `${tag} fn=${fnName}: FUNCTION_SIGNATURES matches BasicEscrow.json ABI`);
+    const abiSig = abiByKind.function.get(fnName);
+    assert.equal(FUNCTION_SIGNATURES[fnName], abiSig, `${tag} fn=${fnName}: FUNCTION_SIGNATURES matches BasicEscrow.json ABI`);
+    assert.equal(selectorOf(FUNCTION_SIGNATURES[fnName]), indepSelector(abiSig), `${tag} fn=${fnName}: selectorOf matches independent keccak256[0..4]`);
   }
   for (const [evName, sig] of Object.entries(EVENT_SIGNATURES)) {
-    assert.equal(sig, abiByKind.event.get(evName), `${tag} ev=${evName}: EVENT_SIGNATURES matches BasicEscrow.json ABI`);
+    const abiSig = abiByKind.event.get(evName);
+    assert.equal(sig, abiSig, `${tag} ev=${evName}: EVENT_SIGNATURES matches BasicEscrow.json ABI`);
+    assert.equal(topicOf(sig), indepTopic(abiSig), `${tag} ev=${evName}: topicOf matches independent full keccak256`);
   }
   for (const [errName, sig] of Object.entries(ERROR_SIGNATURES)) {
-    assert.equal(sig, abiByKind.error.get(errName), `${tag} err=${errName}: ERROR_SIGNATURES matches BasicEscrow.json ABI`);
+    const abiSig = abiByKind.error.get(errName);
+    assert.equal(sig, abiSig, `${tag} err=${errName}: ERROR_SIGNATURES matches BasicEscrow.json ABI`);
+    assert.equal(selectorOf(sig), indepSelector(abiSig), `${tag} err=${errName}: error selector matches independent keccak256[0..4]`);
   }
 
   // 2. Calldata builders (`escrowCallFor`, `buildWithdraw`, `buildPendingWithdrawals`, `approveAmountFor`) & revert decoder!
@@ -1027,36 +1275,50 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   const erc20Terms = { ...nativeTerms, assetKind: 'erc20', asset: token, amountBaseUnits: '50000000' };
   const nativeTradeId = evmTermsHash(domain, nativeTerms);
 
+  // Tuple ABI layout after 4B selector + 32B head offset: word[6] (offset 2 + 8 + 64 + 6*64 = 458..522) is assetKind (0=native, 1=erc20)!
+  const tupleAssetKindWord = callData => callData.slice(2 + 8 + 64 + 6 * 64, 2 + 8 + 64 + 7 * 64);
+
   const fundNatAction = escrowCallFor({ action: 'fund', domain, terms: nativeTerms });
   assert.equal(fundNatAction.expectedEscrowState, 'absent', `${tag}: native fund expects absent`);
   assert.equal(fundNatAction.call.to, escrow, `${tag}: native fund targets escrow`);
   assert.equal(fundNatAction.call.value, nativeTerms.amountBaseUnits, `${tag}: native fund sends exact principal wei`);
-  assert.equal(fundNatAction.call.data.startsWith(`0x${selectorOf(FUNCTION_SIGNATURES.fundNative)}`), true, `${tag}: native fund uses fundNative selector`);
+  assert.equal(fundNatAction.call.data.startsWith(`0x${indepSelector(FUNCTION_SIGNATURES.fundNative)}`), true, `${tag}: native fund uses fundNative selector`);
+  assert.equal(tupleAssetKindWord(fundNatAction.call.data), padUintHex(0), `${tag}: fundNative encodes assetKind === 0`);
 
   const fundTokAction = escrowCallFor({ action: 'fund', domain, terms: erc20Terms });
   assert.equal(fundTokAction.expectedEscrowState, 'absent', `${tag}: erc20 fund expects absent`);
   assert.equal(fundTokAction.call.value, '0', `${tag}: erc20 fund sends zero msg.value`);
-  assert.equal(fundTokAction.call.data.startsWith(`0x${selectorOf(FUNCTION_SIGNATURES.fundToken)}`), true, `${tag}: erc20 fund uses fundToken selector`);
+  assert.equal(fundTokAction.call.data.startsWith(`0x${indepSelector(FUNCTION_SIGNATURES.fundToken)}`), true, `${tag}: erc20 fund uses fundToken selector`);
+  assert.equal(tupleAssetKindWord(fundTokAction.call.data), padUintHex(1), `${tag}: fundToken encodes assetKind === 1`);
   assert.equal(approveAmountFor(erc20Terms), erc20Terms.amountBaseUnits, `${tag}: approveAmountFor returns exact principal`);
   assert.throws(() => approveAmountFor(nativeTerms), EvmEscrowError, `${tag}: approveAmountFor refuses native terms`);
 
   const approveAction = escrowCallFor({ action: 'approve', token, spender: escrow, amountBaseUnits: erc20Terms.amountBaseUnits });
   assert.equal(approveAction.expectedEscrowState, 'absent', `${tag}: approve expects absent`);
   assert.equal(approveAction.call.to, token, `${tag}: approve targets token contract`);
-  assert.equal(escrowCallFor({ action: 'release', escrow, tradeId: nativeTradeId }).expectedEscrowState, 'funded', `${tag}: release expects funded`);
-  assert.equal(escrowCallFor({ action: 'refund', escrow, tradeId: nativeTradeId }).expectedEscrowState, 'funded', `${tag}: refund expects funded`);
+  assert.equal(
+    approveAction.call.data,
+    `0x095ea7b3${padAddrHex(escrow)}${padUintHex(erc20Terms.amountBaseUnits)}`,
+    `${tag}: approve calldata exact`,
+  );
+  const relAction = escrowCallFor({ action: 'release', escrow, tradeId: nativeTradeId });
+  assert.equal(relAction.expectedEscrowState, 'funded', `${tag}: release expects funded`);
+  assert.equal(relAction.call.data, `0x${indepSelector(FUNCTION_SIGNATURES.release)}${padWordHex(nativeTradeId)}`, `${tag}: release calldata exact`);
+  const refAction = escrowCallFor({ action: 'refund', escrow, tradeId: nativeTradeId });
+  assert.equal(refAction.expectedEscrowState, 'funded', `${tag}: refund expects funded`);
+  assert.equal(refAction.call.data, `0x${indepSelector(FUNCTION_SIGNATURES.refund)}${padWordHex(nativeTradeId)}`, `${tag}: refund calldata exact`);
 
   const withdrawCall = buildWithdraw(escrow, buyer, ZERO_ADDRESS);
   assert.equal(withdrawCall.to, escrow, `${tag}: withdraw targets escrow`);
-  assert.equal(withdrawCall.data, `0x${selectorOf(FUNCTION_SIGNATURES.withdraw)}${padAddrHex(buyer)}${padAddrHex(ZERO_ADDRESS)}`, `${tag}: withdraw calldata exact`);
+  assert.equal(withdrawCall.data, `0x${indepSelector(FUNCTION_SIGNATURES.withdraw)}${padAddrHex(buyer)}${padAddrHex(ZERO_ADDRESS)}`, `${tag}: withdraw calldata exact`);
   const pendingCall = buildPendingWithdrawals(escrow, buyer, token);
-  assert.equal(pendingCall.data, `0x${selectorOf(FUNCTION_SIGNATURES.pendingWithdrawals)}${padAddrHex(buyer)}${padAddrHex(token)}`, `${tag}: pendingWithdrawals calldata exact`);
+  assert.equal(pendingCall.data, `0x${indepSelector(FUNCTION_SIGNATURES.pendingWithdrawals)}${padAddrHex(buyer)}${padAddrHex(token)}`, `${tag}: pendingWithdrawals calldata exact`);
 
   // Revert decoding (zero-arg, typed-arg, and unknown selector refusal)!
-  assert.deepEqual(decodeEscrowRevert(`0x${selectorOf(ERROR_SIGNATURES.NothingToWithdraw)}`), { name: 'NothingToWithdraw', args: [] }, `${tag}: decodes zero-arg NothingToWithdraw`);
-  const revInvalidState = decodeEscrowRevert(`0x${selectorOf(ERROR_SIGNATURES.InvalidState)}${padWordHex(nativeTradeId)}${padUintHex(2)}`);
+  assert.deepEqual(decodeEscrowRevert(`0x${indepSelector(ERROR_SIGNATURES.NothingToWithdraw)}`), { name: 'NothingToWithdraw', args: [] }, `${tag}: decodes zero-arg NothingToWithdraw`);
+  const revInvalidState = decodeEscrowRevert(`0x${indepSelector(ERROR_SIGNATURES.InvalidState)}${padWordHex(nativeTradeId)}${padUintHex(2)}`);
   assert.deepEqual(revInvalidState, { name: 'InvalidState', args: [nativeTradeId, '2'] }, `${tag}: decodes InvalidState(bytes32,uint8)`);
-  const revDeadline = decodeEscrowRevert(`0x${selectorOf(ERROR_SIGNATURES.DeadlineOutOfRange)}${padUintHex(100)}${padUintHex(1800)}${padUintHex(86400)}`);
+  const revDeadline = decodeEscrowRevert(`0x${indepSelector(ERROR_SIGNATURES.DeadlineOutOfRange)}${padUintHex(100)}${padUintHex(1800)}${padUintHex(86400)}`);
   assert.deepEqual(revDeadline, { name: 'DeadlineOutOfRange', args: ['100', '1800', '86400'] }, `${tag}: decodes DeadlineOutOfRange(uint64,uint256,uint256)`);
   assert.throws(
     () => decodeEscrowRevert('0xdeadbeef'),
@@ -1064,25 +1326,25 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
     `${tag}: unknown revert selector fails INTEGRITY_FAILURE`,
   );
 
-  // 3. Log decoding, stateFromLogs folding, tradeMatchesTerms & buildChainObservation agreement!
+  // 3. Log decoding, stateFromLogs folding, decodeTrade invariants, tradeMatchesTerms & buildChainObservation!
   const fundedLog = {
     address: escrow,
-    topics: [`0x${topicOf(EVENT_SIGNATURES.Funded)}`, `0x${nativeTradeId}`, `0x${padAddrHex(seller)}`, `0x${padAddrHex(buyer)}`],
+    topics: [`0x${indepTopic(EVENT_SIGNATURES.Funded)}`, `0x${nativeTradeId}`, `0x${padAddrHex(seller)}`, `0x${padAddrHex(buyer)}`],
     data: `0x${padAddrHex(ZERO_ADDRESS)}${padUintHex(nativeTerms.amountBaseUnits)}${padUintHex(nativeTerms.escrowExpirySeconds)}`,
   };
   const releasedLog = {
     address: escrow,
-    topics: [`0x${topicOf(EVENT_SIGNATURES.Released)}`, `0x${nativeTradeId}`, `0x${padAddrHex(buyer)}`],
+    topics: [`0x${indepTopic(EVENT_SIGNATURES.Released)}`, `0x${nativeTradeId}`, `0x${padAddrHex(buyer)}`],
     data: `0x${padAddrHex(ZERO_ADDRESS)}${padUintHex(nativeTerms.amountBaseUnits)}`,
   };
   const deferredLog = {
     address: escrow,
-    topics: [`0x${topicOf(EVENT_SIGNATURES.PayoutDeferred)}`, `0x${nativeTradeId}`, `0x${padAddrHex(buyer)}`],
+    topics: [`0x${indepTopic(EVENT_SIGNATURES.PayoutDeferred)}`, `0x${nativeTradeId}`, `0x${padAddrHex(buyer)}`],
     data: `0x${padAddrHex(ZERO_ADDRESS)}${padUintHex(nativeTerms.amountBaseUnits)}`,
   };
   const withdrawnLog = {
     address: escrow,
-    topics: [`0x${topicOf(EVENT_SIGNATURES.Withdrawn)}`, `0x${padAddrHex(buyer)}`, `0x${padAddrHex(buyer)}`],
+    topics: [`0x${indepTopic(EVENT_SIGNATURES.Withdrawn)}`, `0x${padAddrHex(buyer)}`, `0x${padAddrHex(buyer)}`],
     data: `0x${padAddrHex(ZERO_ADDRESS)}${padUintHex(nativeTerms.amountBaseUnits)}`,
   };
   assert.equal(decodeEscrowLog(escrow, fundedLog).kind, 'Funded', `${tag}: decodes Funded log`);
@@ -1104,6 +1366,26 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
     `${tag}: duplicate Funded log refused`,
   );
 
+  // decodeTrade absent/non-zero & funded zero-party/zero-amount invariants (HIGH-6)!
+  const absentAllZero = encodeTradeReturn({ seller: ZERO_ADDRESS, deadline: '0', stateIndex: 0, buyer: ZERO_ADDRESS, token: ZERO_ADDRESS, amount: '0' });
+  assert.equal(decodeTrade(absentAllZero).state, 'absent', `${tag}: decodeTrade accepts canonical all-zero absent trade`);
+  assert.throws(
+    () => decodeTrade(encodeTradeReturn({ seller: ZERO_ADDRESS, deadline: '0', stateIndex: 0, buyer: ZERO_ADDRESS, token: ZERO_ADDRESS, amount: '1' })),
+    err => err instanceof EvmEscrowError && err.code === 'INTEGRITY_FAILURE',
+    `${tag}: decodeTrade refuses absent trade with non-zero amount`,
+  );
+  for (const [badLabel, badTrade] of [
+    ['zero-seller', { seller: ZERO_ADDRESS, deadline: nativeTerms.escrowExpirySeconds, stateIndex: 1, buyer, token: ZERO_ADDRESS, amount: nativeTerms.amountBaseUnits }],
+    ['zero-buyer', { seller, deadline: nativeTerms.escrowExpirySeconds, stateIndex: 1, buyer: ZERO_ADDRESS, token: ZERO_ADDRESS, amount: nativeTerms.amountBaseUnits }],
+    ['zero-amount', { seller, deadline: nativeTerms.escrowExpirySeconds, stateIndex: 1, buyer, token: ZERO_ADDRESS, amount: '0' }],
+  ]) {
+    assert.throws(
+      () => decodeTrade(encodeTradeReturn(badTrade)),
+      err => err instanceof EvmEscrowError && err.code === 'INTEGRITY_FAILURE',
+      `${tag} badTrade=${badLabel}: decodeTrade refuses corrupt funded trade`,
+    );
+  }
+
   const fundedReturn = encodeTradeReturn({
     seller,
     deadline: nativeTerms.escrowExpirySeconds,
@@ -1115,7 +1397,11 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   const decodedTrade = decodeTrade(fundedReturn);
   assert.equal(decodedTrade.state, 'funded', `${tag}: decodeTrade decodes funded state`);
   assert.equal(tradeMatchesTerms(decodedTrade, nativeTerms), true, `${tag}: tradeMatchesTerms matches genuine terms`);
+  assert.equal(tradeMatchesTerms(decodedTrade, { ...nativeTerms, seller: `0x${'9'.repeat(40)}` }), false, `${tag}: tradeMatchesTerms detects seller mismatch`);
+  assert.equal(tradeMatchesTerms(decodedTrade, { ...nativeTerms, buyer: `0x${'8'.repeat(40)}` }), false, `${tag}: tradeMatchesTerms detects buyer mismatch`);
+  assert.equal(tradeMatchesTerms(decodedTrade, { ...nativeTerms, assetKind: 'erc20', asset: token }), false, `${tag}: tradeMatchesTerms detects token mismatch`);
   assert.equal(tradeMatchesTerms(decodedTrade, { ...nativeTerms, amountBaseUnits: '250000000000000001' }), false, `${tag}: tradeMatchesTerms detects amount mismatch`);
+  assert.equal(tradeMatchesTerms(decodedTrade, { ...nativeTerms, escrowExpirySeconds: '1750007201' }), false, `${tag}: tradeMatchesTerms detects deadline mismatch`);
 
   const binding = parseTradeBinding({ chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-local-v1', tradeId: nativeTradeId });
   const blockHash10 = `0x${randHex(rng, 32)}`;
@@ -1148,16 +1434,23 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   // 4. createEip1193ChainReader end-to-end reads & fault injection!
   const txHash1 = `0x${randHex(rng, 32)}`;
   let headBlockReads = 0;
+  let readerRpcCalls = 0;
+  let abortMidFlight = null;
   const readerRpc = {
     getTradeReturn: fundedReturn,
     escrowCode: '0x6080',
     reorgHead: false,
     wrongTxHash: false,
+    wrongReceiptHash: false,
   };
   const reader = createEip1193ChainReader({
     escrow,
     now: () => 1750000200,
     request: async ({ method, params = [] }) => {
+      readerRpcCalls++;
+      if (abortMidFlight !== null) {
+        abortMidFlight.abort();
+      }
       switch (method) {
         case 'eth_chainId':
           return '0x7a69';
@@ -1183,7 +1476,7 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
           };
         case 'eth_getTransactionReceipt':
           return {
-            transactionHash: txHash1,
+            transactionHash: readerRpc.wrongReceiptHash ? `0x${'bb'.repeat(32)}` : txHash1,
             blockNumber: '0x10',
             blockHash: blockHash10,
             status: '0x1',
@@ -1217,6 +1510,13 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   const stateRes = await reader.escrowState(binding, '16', sigOk, blockHash10);
   assert.equal(stateRes.ok && stateRes.value === 'funded', true, `${tag}: reader.escrowState returns funded at pinned block`);
 
+  // Reorg during escrowState MUST fail INTEGRITY_FAILURE!
+  headBlockReads = 0;
+  readerRpc.reorgHead = true;
+  const reorgState = await reader.escrowState(binding, '16', sigOk, blockHash10);
+  assert.equal(reorgState.ok === false && reorgState.error.code === 'INTEGRITY_FAILURE', true, `${tag}: reorg during escrowState fails INTEGRITY_FAILURE`);
+  readerRpc.reorgHead = false;
+
   // Pre-deployment empty return + empty code -> 'absent'; deployed contract empty return -> INTEGRITY_FAILURE!
   headBlockReads = 0;
   readerRpc.getTradeReturn = '0x';
@@ -1241,16 +1541,30 @@ test('PBT: cross-layer BasicEscrow.json ABI oracle <-> evm-escrow decoders <-> c
   const goodObs = await reader.escrowObservation(binding, { signal: sigOk, generation: 1, requestSequence: 4 });
   assert.equal(goodObs.ok && goodObs.value.state === 'funded' && goodObs.value.finality === 'pending', true, `${tag}: escrowObservation reports funded/pending`);
 
-  // Hostile RPC returning wrong txHash MUST fail INTEGRITY_FAILURE!
+  // Hostile RPC returning wrong txHash (transaction & receipt) MUST fail INTEGRITY_FAILURE!
   readerRpc.wrongTxHash = true;
   const badTxRes = await reader.transaction(txHash1, sigOk);
   assert.equal(badTxRes.ok === false && badTxRes.error.code === 'INTEGRITY_FAILURE', true, `${tag}: mismatched txHash from RPC fails INTEGRITY_FAILURE`);
+  readerRpc.wrongTxHash = false;
 
-  // Pre-aborted signal MUST fail CANCELLED!
+  readerRpc.wrongReceiptHash = true;
+  const badRcptRes = await reader.receipt(txHash1, sigOk);
+  assert.equal(badRcptRes.ok === false && badRcptRes.error.code === 'INTEGRITY_FAILURE', true, `${tag}: mismatched receipt transactionHash from RPC fails INTEGRITY_FAILURE`);
+  readerRpc.wrongReceiptHash = false;
+
+  // Pre-aborted signal MUST fail CANCELLED with ZERO RPC calls; post-await abort MUST also return CANCELLED!
+  const callsBeforePreAbort = readerRpcCalls;
   const abortedAc = new AbortController();
   abortedAc.abort();
   const cancelledCid = await reader.chainId(abortedAc.signal);
   assert.equal(cancelledCid.ok === false && cancelledCid.error.code === 'CANCELLED', true, `${tag}: pre-aborted signal returns CANCELLED`);
+  assert.equal(readerRpcCalls, callsBeforePreAbort, `${tag}: pre-aborted signal performs zero RPC calls`);
+
+  const midAc = new AbortController();
+  abortMidFlight = midAc;
+  const postAwaitCancelled = await reader.chainId(midAc.signal);
+  abortMidFlight = null;
+  assert.equal(postAwaitCancelled.ok === false && postAwaitCancelled.error.code === 'CANCELLED', true, `${tag}: post-await abort returns CANCELLED`);
 });
 
 // ============================================================================
@@ -1262,8 +1576,12 @@ test('PBT: cross-layer ExchangeCheckpoint parsing, seller-first ordering, legacy
   const tag = `seed=0x${seed.toString(16)} tag=cross-layer-exchange-checkpoint`;
 
   const provider = createLocalNobleNostrProvider();
-  const sellerIdent = await provider.generate();
-  const buyerIdent = await provider.generate();
+  const sellerSk = randBytes(rng, 32);
+  sellerSk[0] = (sellerSk[0] & 0x7f) | 0x01;
+  const buyerSk = randBytes(rng, 32);
+  buyerSk[0] = (buyerSk[0] & 0x7f) | 0x02;
+  const sellerIdent = { secretKey: sellerSk, publicKey: await provider.publicKey(sellerSk) };
+  const buyerIdent = { secretKey: buyerSk, publicKey: await provider.publicKey(buyerSk) };
 
   const orderId = randHex(rng, 32);
   const ad = adAddress(sellerIdent.publicKey, orderId);
@@ -1322,6 +1640,17 @@ test('PBT: cross-layer ExchangeCheckpoint parsing, seller-first ordering, legacy
   assert.equal(parsedBound.history[0].type, 'terms-offer', `${tag}: canonical history puts terms-offer first`);
   assert.equal(parsedBound.history[1].type, 'terms-accept', `${tag}: canonical history puts terms-accept second`);
 
+  // Inclusive equal boundaries (adMin === adMax & offer.admittedAtSeconds === accept.admittedAtSeconds) MUST succeed!
+  const parsedEqualBounds = parseExchangeCheckpoint({
+    format: EXCHANGE_CHECKPOINT_FORMAT,
+    session: { ...boundSession, adMin: '5000', adMax: '5000' },
+    history: [
+      { type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap },
+      { type: 'terms-accept', admittedAtSeconds: nowSec, wrap: acceptWrap },
+    ],
+  });
+  assert.ok(parsedEqualBounds !== null, `${tag}: inclusive adMin === adMax and equal admittedAtSeconds parse cleanly`);
+
   // 2. Request matching & topic tag selection (bound vs legacy)!
   assert.equal(checkpointMatchesRequest(parsedBound.session, nonce), true, `${tag}: bound checkpoint matches its own request nonce`);
   assert.equal(checkpointMatchesRequest(parsedBound.session, randHex(rng, 32)), false, `${tag}: bound checkpoint refuses foreign request nonce`);
@@ -1344,23 +1673,48 @@ test('PBT: cross-layer ExchangeCheckpoint parsing, seller-first ordering, legacy
     `${tag}: legacy checkpoint uses LEGACY_EXCHANGE_TOPIC tags`,
   );
 
-  // 3. Exhaustive structural, cryptographic, temporal, and boundary refusals!
+  // 3. Exhaustive structural, cryptographic, temporal, and MAX_EXCHANGE_CHECKPOINT_BYTES refusals!
   const badTamperedWrap = { ...offerWrap, sig: (offerWrap.sig[0] === 'a' ? 'b' : 'a') + offerWrap.sig.slice(1) };
   const getterSession = { ...boundSession };
   Object.defineProperty(getterSession, 'selected', { enumerable: true, get: () => true });
+
+  // Unshadowed buyer === seller session: session.id validly matches `${ad}|${seller}|${nonce}` so ONLY buyer === seller rejects!
+  const selfBuyerSession = {
+    ...boundSession,
+    buyer: sellerIdent.publicKey,
+    id: `${ad}|${sellerIdent.publicKey}|${nonce}`,
+  };
+
+  // Unshadowed MAX_EXCHANGE_CHECKPOINT_BYTES (> 196_608) refusal:
+  // Each kind-1059 wrap has 85,000 `"` bytes (<= 90,000 maxContentBytes, ~170KB JSON <= 196,608 per wrap),
+  // so verifyEventSync passes on BOTH wraps, while combined serialized checkpoint (~341KB) exceeds 196,608!
+  const wrapLimits = { maxContentBytes: 90_000, maxTags: 4, maxTagItems: 4, maxTagItemBytes: 256, maxJsonBytes: MAX_EXCHANGE_CHECKPOINT_BYTES, allowedKinds: [1059] };
+  const bigContent = '"'.repeat(85_000);
+  const bigWrap1 = await signEvent({ kind: 1059, created_at: nowSec, tags: [['p', sellerIdent.publicKey]], content: bigContent }, sellerIdent.secretKey, provider, wrapLimits);
+  const bigWrap2 = await signEvent({ kind: 1059, created_at: nowSec + 1, tags: [['p', sellerIdent.publicKey]], content: bigContent }, buyerIdent.secretKey, provider, wrapLimits);
+  const oversizedCheckpoint = {
+    format: EXCHANGE_CHECKPOINT_FORMAT,
+    session: boundSession,
+    history: [
+      { type: 'terms-offer', admittedAtSeconds: nowSec, wrap: bigWrap1 },
+      { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: bigWrap2 },
+    ],
+  };
+  assert.equal(ENC.encode(JSON.stringify(oversizedCheckpoint)).byteLength > MAX_EXCHANGE_CHECKPOINT_BYTES, true, `${tag}: oversized checkpoint exceeds 196608 serialized bytes`);
 
   const badCheckpoints = [
     ['wrong-format', { format: 'wrong/v1', session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['buyer-selected-true', { format: EXCHANGE_CHECKPOINT_FORMAT, session: { ...boundSession, role: 'buyer', selected: true }, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['min-gt-max', { format: EXCHANGE_CHECKPOINT_FORMAT, session: { ...boundSession, adMin: '6000', adMax: '5000' }, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['zero-ad-expiry', { format: EXCHANGE_CHECKPOINT_FORMAT, session: { ...boundSession, adExpiresAtSeconds: 0 }, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
-    ['buyer-eq-seller', { format: EXCHANGE_CHECKPOINT_FORMAT, session: { ...boundSession, buyer: sellerIdent.publicKey }, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
+    ['buyer-eq-seller-unshadowed', { format: EXCHANGE_CHECKPOINT_FORMAT, session: selfBuyerSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['duplicate-type', { format: EXCHANGE_CHECKPOINT_FORMAT, session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-offer', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['duplicate-wrap-id', { format: EXCHANGE_CHECKPOINT_FORMAT, session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: offerWrap }] }],
     ['offer-after-accept', { format: EXCHANGE_CHECKPOINT_FORMAT, session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec + 10, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['tampered-wrap-sig', { format: EXCHANGE_CHECKPOINT_FORMAT, session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: badTamperedWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['getter-trap-session', { format: EXCHANGE_CHECKPOINT_FORMAT, session: getterSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }] }],
     ['three-history-items', { format: EXCHANGE_CHECKPOINT_FORMAT, session: boundSession, history: [{ type: 'terms-offer', admittedAtSeconds: nowSec, wrap: offerWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 5, wrap: acceptWrap }, { type: 'terms-accept', admittedAtSeconds: nowSec + 6, wrap: acceptWrap }] }],
+    ['oversized-checkpoint-bytes', oversizedCheckpoint],
   ];
   for (const [label, bad] of badCheckpoints) {
     assert.equal(parseExchangeCheckpoint(bad), null, `${tag} bad=${label}: parseExchangeCheckpoint returns null`);
@@ -1395,14 +1749,15 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
   assert.equal(freezeAuthorityPermitted(permits, mintA, authB), false, `${tag}: rotated freezeAuthority refused`);
   assert.equal(freezeAuthorityPermitted(permits, base58Encode(randBytes(rng, 32)), authA), false, `${tag}: unpermitted mint refused`);
 
-  // 64 unique permits allowed; 65th, duplicate mint, and accessor getter MUST throw!
+  // 64 unique permits allowed; 65th, duplicate mint, and accessor getter MUST throw exact fixed message!
+  const permitErrMatcher = { message: 'Invalid Solana freeze-authority permits.' };
   const maxPermits = Array.from({ length: 64 }, () => ({ mint: base58Encode(randBytes(rng, 32)), freezeAuthority: authA }));
   assert.equal(parseFreezeAuthorityPermits(maxPermits).size, 64, `${tag}: 64 unique permits accepted`);
-  assert.throws(() => parseFreezeAuthorityPermits([...maxPermits, { mint: base58Encode(randBytes(rng, 32)), freezeAuthority: authA }]), `${tag}: 65th permit refused`);
-  assert.throws(() => parseFreezeAuthorityPermits([{ mint: mintA, freezeAuthority: authA }, { mint: mintA, freezeAuthority: authB }]), `${tag}: duplicate mint refused`);
+  assert.throws(() => parseFreezeAuthorityPermits([...maxPermits, { mint: base58Encode(randBytes(rng, 32)), freezeAuthority: authA }]), permitErrMatcher, `${tag}: 65th permit refused`);
+  assert.throws(() => parseFreezeAuthorityPermits([{ mint: mintA, freezeAuthority: authA }, { mint: mintA, freezeAuthority: authB }]), permitErrMatcher, `${tag}: duplicate mint refused`);
   const getterPermit = { freezeAuthority: authA };
   Object.defineProperty(getterPermit, 'mint', { enumerable: true, get: () => mintA });
-  assert.throws(() => parseFreezeAuthorityPermits([getterPermit]), `${tag}: getter-trap permit refused`);
+  assert.throws(() => parseFreezeAuthorityPermits([getterPermit]), permitErrMatcher, `${tag}: getter-trap permit refused`);
 
   const mkSnap = (state, deadlineSeconds, timestampSeconds) => ({
     escrow: state === null ? null : { state, deadlineSeconds },
@@ -1416,6 +1771,9 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
   assert.equal(actAtDeadline.ok && actAtDeadline.value.release === false && actAtDeadline.value.refund === true, true, `${tag}: funded at deadline opens refund only`);
   const actUnfunded = settlementActions(mkSnap(null, '2000', '1500'), '300');
   assert.equal(actUnfunded.ok && actUnfunded.value.release === false && actUnfunded.value.refund === false, true, `${tag}: absent escrow opens neither release nor refund`);
+  // Unshadowed funded && guard on release: 'released' escrow with timestamp well before release margin (releaseOpen===true) MUST still yield release=false!
+  const actAlreadyReleased = settlementActions(mkSnap('released', '2000', '1500'), '300');
+  assert.equal(actAlreadyReleased.ok && actAlreadyReleased.value.release === false && actAlreadyReleased.value.refund === false, true, `${tag}: already-released escrow before margin closes release (unshadowed)`);
   const actBadMargin = settlementActions(mkSnap('funded', '2000', '1500'), 'not-a-number');
   assert.equal(actBadMargin.ok === false && actBadMargin.error.code === 'INVALID_INPUT', true, `${tag}: invalid releaseMargin fails INVALID_INPUT`);
 
@@ -1477,17 +1835,23 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
         : to === 'finalized' ? { outcome: { slot: '60', err: null } }
           : to === 'failed' ? { outcome: { slot: '60', err: 'AccountInUse' } } : {};
       if (allowed) {
-        // Test backward clock clamping (`now = 999 < current.updatedAt = 1010`) -> updatedAt MUST stay monotonic!
-        const next = transitionIntent(cur, to, 999, changes);
-        assert.equal(next.state, to, `${tag} ${from}->${to}: legal transition succeeds`);
-        assert.equal(next.updatedAt, 1010, `${tag} ${from}->${to}: updatedAt never moves backwards`);
+        // Test backward clock clamping (`now = 999 < 1010`) AND forward advance (`now = 1025 > 1010`)!
+        const nextBack = transitionIntent(cur, to, 999, changes);
+        assert.equal(nextBack.state, to, `${tag} ${from}->${to}: legal transition succeeds`);
+        assert.equal(nextBack.updatedAt, 1010, `${tag} ${from}->${to}: updatedAt never moves backwards`);
+        const nextFwd = transitionIntent(cur, to, 1025, changes);
+        assert.equal(nextFwd.updatedAt, 1025, `${tag} ${from}->${to}: updatedAt advances when now > current.updatedAt`);
         if (to === 'sendMarked') {
-          assert.equal(next.sendMarkedAt, 1010, `${tag} ${from}->${to}: sendMarkedAt pinned on mark`);
+          assert.equal(nextBack.sendMarkedAt, 1010, `${tag} ${from}->${to}: sendMarkedAt pinned on mark`);
         } else if (cur.sendMarkedAt !== null) {
-          assert.equal(next.sendMarkedAt, cur.sendMarkedAt, `${tag} ${from}->${to}: sendMarkedAt never cleared (D9)`);
+          assert.equal(nextBack.sendMarkedAt, cur.sendMarkedAt, `${tag} ${from}->${to}: sendMarkedAt never cleared (D9)`);
         }
       } else {
-        assert.throws(() => transitionIntent(cur, to, 1020, changes), `${tag} ${from}->${to}: illegal transition refused`);
+        assert.throws(
+          () => transitionIntent(cur, to, 1020, changes),
+          err => failureOf(err) === 'CONFLICT',
+          `${tag} ${from}->${to}: illegal transition refused with CONFLICT`,
+        );
       }
     }
   }
@@ -1498,18 +1862,44 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
   assert.equal(isTerminal(legacySignedCancel), false, `${tag}: legacy signed cancellation is NOT terminal until reconciled`);
   assert.equal(transitionIntent(legacySignedCancel, 'dropped', 1020).state, 'dropped', `${tag}: legacy signed cancellation reconciles to dropped`);
   assert.equal(transitionIntent(legacySignedCancel, 'finalized', 1020, { outcome: { slot: '60', err: null } }).state, 'finalized', `${tag}: legacy signed cancellation reconciles to finalized`);
-  assert.throws(() => transitionIntent(legacySignedCancel, 'sendMarked', 1020), `${tag}: legacy signed cancellation cannot transition to sendMarked`);
+  assert.equal(transitionIntent(legacySignedCancel, 'failed', 1020, { outcome: { slot: '60', err: 'AccountInUse' } }).state, 'failed', `${tag}: legacy signed cancellation reconciles to failed`);
+  assert.throws(
+    () => transitionIntent(legacySignedCancel, 'sendMarked', 1020),
+    err => failureOf(err) === 'CONFLICT',
+    `${tag}: legacy signed cancellation cannot transition to sendMarked`,
+  );
 
-  // verifyIntentForTrade binding/chain/escrow checks + effectVisible & checkJournalObservation!
+  // verifyIntentForTrade binding/chain/pin/escrow checks + effectVisible across ALL 4 actions + checkJournalObservation!
   const validFundIntent = mkIntent('finalized');
   verifyIntentForTrade(validFundIntent, bound);
-  assert.throws(() => verifyIntentForTrade(mkIntent('prepared', { genesisHash: base58Encode(randBytes(rng, 32)) }), bound), err => err.code === 'WRONG_CHAIN', `${tag}: wrong genesisHash fails WRONG_CHAIN`);
-  assert.throws(() => verifyIntentForTrade(mkIntent('prepared', { escrow: base58Encode(randBytes(rng, 32)) }), bound), err => err.code === 'INTEGRITY_FAILURE', `${tag}: wrong escrow PDA fails INTEGRITY_FAILURE`);
+  assert.throws(() => verifyIntentForTrade(mkIntent('prepared', { genesisHash: base58Encode(randBytes(rng, 32)) }), bound), err => failureOf(err) === 'WRONG_CHAIN', `${tag}: wrong genesisHash fails WRONG_CHAIN`);
+  assert.throws(() => verifyIntentForTrade(mkIntent('prepared', { programDataSha256: randHex(rng, 32) }), bound), err => failureOf(err) === 'WRONG_CHAIN', `${tag}: wrong programDataSha256 pin fails WRONG_CHAIN`);
+  assert.throws(() => verifyIntentForTrade(mkIntent('prepared', { escrow: base58Encode(randBytes(rng, 32)) }), bound), err => failureOf(err) === 'INTEGRITY_FAILURE', `${tag}: wrong escrow PDA fails INTEGRITY_FAILURE`);
+
+  const mkActionIntent = (action, expectedEscrowState, ix) => {
+    const mBytes = compileLegacyMessage(SOL_SELLER.address, [ix], bh);
+    return mkIntent('finalized', {
+      action,
+      expectedEscrowState,
+      message: Buffer.from(mBytes).toString('base64'),
+      signature: base58Encode(ed25519.sign(mBytes, SOL_SELLER.seed)),
+    });
+  };
+  const releaseIntent = mkActionIntent('release', 'funded', buildRelease(bound).value);
+  const refundIntent = mkActionIntent('refund', 'funded', buildRefund(bound).value);
+  const payoutIntent = mkActionIntent('payout', 'released', buildPayout(bound, 'released').value);
   assert.equal(effectVisible(validFundIntent, 'funded', false), true, `${tag}: finalized fund effect visible on funded`);
   assert.equal(effectVisible(validFundIntent, 'absent', false), false, `${tag}: finalized fund effect NOT visible on absent`);
+  assert.equal(effectVisible(releaseIntent, 'released', false), true, `${tag}: finalized release effect visible on released`);
+  assert.equal(effectVisible(releaseIntent, 'funded', false), false, `${tag}: finalized release effect NOT visible on funded`);
+  assert.equal(effectVisible(refundIntent, 'refunded', false), true, `${tag}: finalized refund effect visible on refunded`);
+  assert.equal(effectVisible(refundIntent, 'funded', false), false, `${tag}: finalized refund effect NOT visible on funded`);
+  assert.equal(effectVisible(payoutIntent, 'released', true), true, `${tag}: finalized payout effect visible when released & paidOut=true`);
+  assert.equal(effectVisible(payoutIntent, 'released', false), false, `${tag}: finalized payout effect NOT visible when paidOut=false`);
+
   checkJournalObservation([validFundIntent], '50', 'funded', false);
-  assert.throws(() => checkJournalObservation([validFundIntent], '49', 'funded', false), err => err.code === 'INTEGRITY_FAILURE', `${tag}: slot rollback behind outcome.slot fails INTEGRITY_FAILURE`);
-  assert.throws(() => checkJournalObservation([validFundIntent], '55', 'absent', false), err => err.code === 'INTEGRITY_FAILURE', `${tag}: missing finalized effect fails INTEGRITY_FAILURE`);
+  assert.throws(() => checkJournalObservation([validFundIntent], '49', 'funded', false), err => failureOf(err) === 'INTEGRITY_FAILURE', `${tag}: slot rollback behind outcome.slot fails INTEGRITY_FAILURE`);
+  assert.throws(() => checkJournalObservation([validFundIntent], '55', 'absent', false), err => failureOf(err) === 'INTEGRITY_FAILURE', `${tag}: missing finalized effect fails INTEGRITY_FAILURE`);
 
   // 3. Submit helpers (`SEND_CONFIG`, `isSolanaSendRpc`, `summarizeTransactionError`) + full D9 fault-injection pipeline over real EncryptedVaultService!
   assert.equal(MAX_PROCESSING_AGE, 150, `${tag}: MAX_PROCESSING_AGE === 150`);
@@ -1571,18 +1961,47 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
         assert.equal(planRes.ok, true, `${tag}: planFund builds valid native funding plan`);
         const plan = planRes.value;
 
-        // anchorBlockhash returns finalized blockhash with lastValidBlockHeight === height + 150!
+        // anchorBlockhash returns finalized blockhash with lastValidBlockHeight === height + 150,
+        // and refuses mismatched lastValidBlockHeight & wrong genesisHash!
         const anchored = await anchorBlockhash(ctx, bound, plan);
         assert.equal(anchored.lastValidBlockHeight, cluster.height + MAX_PROCESSING_AGE, `${tag}: anchorBlockhash binds exact lastValidBlockHeight`);
 
-        // Cancel path on unsigned prepared intent: prepare -> cancelIntent -> cancelled!
+        cluster.handle = input => {
+          if (input.method === 'getLatestBlockhash') {
+            return { context: { slot: cluster.slot }, value: { blockhash: cluster.hashOf(cluster.slot), lastValidBlockHeight: cluster.height + MAX_PROCESSING_AGE - 1 } };
+          }
+          return undefined;
+        };
+        await assert.rejects(
+          () => anchorBlockhash(ctx, bound, plan),
+          err => failureOf(err) === 'INTEGRITY_FAILURE',
+          `${tag}: anchorBlockhash refuses lastValidBlockHeight !== height + 150`,
+        );
+        cluster.handle = input => (input.method === 'getGenesisHash' ? base58Encode(randBytes(rng, 32)) : undefined);
+        await assert.rejects(
+          () => anchorBlockhash(ctx, bound, plan),
+          err => failureOf(err) === 'WRONG_CHAIN',
+          `${tag}: anchorBlockhash refuses mismatched genesisHash`,
+        );
+        cluster.handle = undefined;
+
+        // Cancel path on unsigned prepared intent: prepare -> recheckPreparedBlockhash -> cancelIntent -> cancelled!
         const prepCancel = await prepareIntent(ctx, bound, plan, null);
         assert.equal(prepCancel.record.state, 'prepared', `${tag}: prepareIntent writes prepared record`);
         await recheckPreparedBlockhash(ctx, bound, prepCancel.record, plan);
+        // recheckPreparedBlockhash refuses expired blockhash when isBlockhashValid returns false!
+        cluster.handle = input => (input.method === 'isBlockhashValid' ? { context: { slot: cluster.slot }, value: false } : undefined);
+        await assert.rejects(
+          () => recheckPreparedBlockhash(ctx, bound, prepCancel.record, plan),
+          err => failureOf(err) === 'EXPIRED',
+          `${tag}: recheckPreparedBlockhash refuses invalid blockhash with EXPIRED`,
+        );
+        cluster.handle = undefined;
+
         const cancelled = await cancelIntent(ctx, bound, prepCancel);
         assert.equal(cancelled.record.state === 'cancelled' && cancelled.record.signature === null, true, `${tag}: cancelIntent cancels unsigned prepared intent`);
 
-        // Full D9 fault-injection path: prepare -> signIntent -> markAndSend (RPC throws!) -> state='unknown', sendMarkedAt preserved, EXACTLY 1 send call!
+        // Full D9 fault-injection path: prepare -> signIntent -> markAndSend (RPC throws!) -> state='unknown', sendMarkedAt preserved, EXACTLY 1 send call with exact SEND_CONFIG!
         const prep2 = await prepareIntent(ctx, bound, plan, null);
         const sessionRes = await connectWalletRole(walletFake.wallet, bound, 'seller', SOL_WALLET_CHAIN);
         assert.equal(sessionRes.ok, true, `${tag}: connectWalletRole binds seller Wallet Standard session`);
@@ -1600,6 +2019,7 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
         cluster.sendBehavior = () => { throw new Error('simulated-rpc-socket-reset'); };
         const afterFaultSend = await markAndSend(ctx, bound, signedStored, signedStored.signed);
         assert.equal(cluster.sendCalls.length, 1, `${tag}: markAndSend broadcasts EXACTLY once (never auto-resends on error)`);
+        assert.deepEqual(cluster.sendCalls[0].rpcOptions, SEND_CONFIG, `${tag}: sendOnce forwards exact SEND_CONFIG (skipPreflight=true, maxRetries=0)`);
         assert.equal(afterFaultSend.record.state, 'unknown', `${tag}: thrown sendTransaction transitions sendMarked -> unknown`);
         assert.equal(typeof afterFaultSend.record.sendMarkedAt === 'number', true, `${tag}: sendMarkedAt preserved after uncertain broadcast (D9)`);
 
@@ -1610,9 +2030,16 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
         const obsAtBoundary = await observeIntent(ctx, bound, afterFaultSend.record);
         assert.equal(obsAtBoundary.kind, 'open', `${tag}: height === lastValidBlockHeight remains open (not prematurely dropped)`);
 
-        // Advance 1 more block past lastValidBlockHeight with no status -> definitively 'dropped' -> applyObservation writes 'dropped' while keeping sendMarkedAt!
+        // Advance 1 more block past lastValidBlockHeight:
+        // FIRST test truncated RPC ledger history (firstAvailableBlock > blockhashSlot) -> MUST stay 'open' (HIGH-8)!
         cluster.advance(1, 1);
         assert.equal(cluster.height, lastValid + 1, `${tag}: cluster height exceeds lastValidBlockHeight by 1`);
+        cluster.firstAvailableBlock = Number(afterFaultSend.record.blockhashSlot) + 1;
+        const obsPruned = await observeIntent(ctx, bound, afterFaultSend.record);
+        assert.equal(obsPruned.kind, 'open', `${tag}: pruned RPC history (firstAvailableBlock > blockhashSlot) stays open instead of falsely dropping`);
+
+        // THEN restore full ledger history (firstAvailableBlock = 0) -> definitively 'dropped' -> applyObservation writes 'dropped' while keeping sendMarkedAt!
+        cluster.firstAvailableBlock = 0;
         const obsDropped = await observeIntent(ctx, bound, afterFaultSend.record);
         assert.equal(obsDropped.kind, 'dropped', `${tag}: height > lastValidBlockHeight with absent status & full history observes dropped`);
         const appliedDrop = await applyObservation(ctx, bound, afterFaultSend, obsDropped);
