@@ -620,6 +620,33 @@ test('PBT: TradeAuthority G08 source separation, contradiction matrix, freshness
     } finally {
       a2.dispose();
     }
+
+    // A66: dispatchLocal at generation cap returns 'invalid' without updating walletGeneration!
+    const a3 = createTradeAuthority({ binding, generation: Number.MAX_SAFE_INTEGER - 1, walletGeneration: 0, readValidated: async () => ({ ok: true, value: mkObs() }) });
+    try {
+      assert.equal(
+        a3.dispatchLocal(mkEnv('wallet', 'wallet-invalidated', { walletGeneration: 1 }, { generation: Number.MAX_SAFE_INTEGER - 1, sequence: 1 })),
+        'invalid',
+        `${tag}: dispatchLocal at generation cap returns invalid`,
+      );
+      assert.equal(a3.readView(10_000).walletGeneration, 0, `${tag}: failed invalidate in dispatchLocal leaves walletGeneration unchanged`);
+    } finally {
+      a3.dispose();
+    }
+
+    // A67: same-turn malformed payload (entering catch) + invalidate -> CANCELLED and never clobbers loading to reorged!
+    const gCatchRace = deferred();
+    const aCatchRace = createTradeAuthority({ binding, generation: 0, walletGeneration: 0, readValidated: () => gCatchRace.promise });
+    try {
+      const pCatch = aCatchRace.refresh(binding);
+      gCatchRace.resolve({ ok: 'bad' });
+      assert.equal(aCatchRace.invalidate(binding).ok, true, `${tag}: catch-race same-turn invalidate ok`);
+      const rCatch = await pCatch;
+      assert.equal(rCatch.ok === false && rCatch.error.code === 'CANCELLED', true, `${tag}: same-turn catch+invalidate settles CANCELLED`);
+      assert.equal(aCatchRace.readView(10_000).chainHealth, 'loading', `${tag}: same-turn catch+invalidate never sets reorged`);
+    } finally {
+      aCatchRace.dispose();
+    }
   }
 });
 
@@ -1065,6 +1092,7 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
       ['latest-same-num-diff-hash', { latestNumber: 16, latestHash: BAD_HASH, latestTimestamp: 1500 }, 'INTEGRITY_FAILURE'],
       ['latest-same-num-diff-time', { latestNumber: 16, latestHash: FIN_HASH, latestTimestamp: 1501 }, 'INTEGRITY_FAILURE'],
       ['latest-recheck-drift', { latestRecheck: { number: '0x11', hash: BAD_HASH, timestamp: hexQty(1500) } }, 'INTEGRITY_FAILURE'],
+      ['clock-negative-initial', { clock: -1 }, 'UNAVAILABLE'],
       ['clock-backward-in-read', { clockDeltaOnChainId: -1 }, 'UNAVAILABLE'],
       ['clock-timeout-in-read', { clockDeltaOnChainId: 10_000 }, 'TIMEOUT'],
       ['timestamp-overflow-u64-both', { finTimestamp: 1n << 64n, latestTimestamp: 1n << 64n }, 'INTEGRITY_FAILURE'],
@@ -1408,6 +1436,30 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
     assert.equal((await sTruthyCurrent.execution.submit(sTruthyCurrent.intent, 0)).error.code, 'LOCKED', `${tag}: truthy non-boolean isCurrent() -> LOCKED`);
     sTruthyCurrent.execution.dispose();
 
+    // M5 (E61): synchronous dispose() inside isCurrent() returning true MUST fail LOCKED with 0 port calls!
+    let selfExec = null;
+    const sSelfDispose = makeExecSetup({
+      isCurrent: () => {
+        selfExec.dispose();
+        return true;
+      },
+    });
+    selfExec = sSelfDispose.execution;
+    assert.equal((await sSelfDispose.execution.submit(sSelfDispose.intent, 0)).error.code, 'LOCKED', `${tag}: sync dispose inside isCurrent() returning true -> LOCKED`);
+    assert.equal(sSelfDispose.events.length, 0, `${tag}: sync dispose inside isCurrent invokes 0 ports`);
+
+    // L4 (E62): disposed execution MUST NOT invoke isCurrent() on subsequent submit()!
+    let isCurrentCallsAfterDispose = 0;
+    const sNoCallPostDispose = makeExecSetup({
+      isCurrent: () => {
+        isCurrentCallsAfterDispose++;
+        return true;
+      },
+    });
+    sNoCallPostDispose.execution.dispose();
+    assert.equal((await sNoCallPostDispose.execution.submit(sNoCallPostDispose.intent, 0)).error.code, 'LOCKED', `${tag}: disposed submit -> LOCKED`);
+    assert.equal(isCurrentCallsAfterDispose, 0, `${tag}: disposed execution skips isCurrent callback`);
+
     const sBadSig = makeExecSetup();
     assert.equal((await sBadSig.execution.submit(sBadSig.intent, 0, { aborted: false })).error.code, 'INVALID_INPUT', `${tag}: fake AbortSignal object -> INVALID_INPUT`);
     const forgedProtoSig = Object.create(AbortSignal.prototype);
@@ -1506,6 +1558,7 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
       ['mark-throws', { journal: { markSending: async () => { throw new Error('SECRET_TOKEN_XYZ'); } } }, 0],
       ['final-account-drift', { onRpc: ({ method, accountsCalls }) => (method === 'eth_accounts' && accountsCalls === 1 ? [otherAccount] : undefined) }, 0],
       ['final-chain-drift', { onRpc: ({ method, chainCalls }) => (method === 'eth_chainId' && chainCalls === 1 ? '0x1' : undefined) }, 0],
+      ['final-chain-upper', { onRpc: ({ method, chainCalls }) => (method === 'eth_chainId' && chainCalls === 1 ? '0x7A69' : undefined) }, 0],
       ['final-account-throws', { onRpc: ({ method, accountsCalls }) => { if (method === 'eth_accounts' && accountsCalls === 1) throw { code: 4001 }; return undefined; } }, 0],
       ['send-4001', { onRpc: ({ method }) => { if (method === 'eth_sendTransaction') throw { code: 4001, message: 'SECRET_TOKEN_XYZ' }; return undefined; } }, 1],
       ['send-malformed-hash', { sendHash: '0x1234' }, 1],
@@ -1705,6 +1758,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
   const wanted = { seller, buyer, asset: ZERO_ADDRESS, amountBaseUnits: '1000', expirySeconds: '2000' };
 
   const genHash = `0x${randHex(rng, 32)}`;
+  const h8 = `0x${randHex(rng, 32)}`;
   const h9 = `0x${randHex(rng, 32)}`;
   const h10 = `0x${randHex(rng, 32)}`;
   const h11 = `0x${randHex(rng, 32)}`;
@@ -1714,6 +1768,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
   const creditData = '0x87654321';
 
   const genesis = { number: '0x0', hash: genHash, timestamp: '0x1' };
+  const b8 = { number: '0x8', hash: h8, timestamp: '0x50' };
   const b9 = { number: '0x9', hash: h9, timestamp: '0x5a' };
   const b10 = { number: '0xa', hash: h10, timestamp: '0x64' };
   const b11 = { number: '0xb', hash: h11, timestamp: '0x6e' };
@@ -1762,6 +1817,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
             const p = input.params[0];
             if (p === '0x0') return genesis;
             if (p === 'finalized' || p === '0xa') return b10;
+            if (p === '0x8') return b8;
             if (p === '0x9') return b9;
             if (p === '0xb') return b11;
             return null;
@@ -2054,6 +2110,22 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       rSplitAnchor.reader.dispose();
     }
 
+    // M3 (R98): #inclusion canonical header returns wrong block height (1st 0xa={number:'0x9',hash:h10}, 2nd #recheck=b10)!
+    let splitHeightCalls = 0;
+    const rSplitHeight = mkReceiptReader({}, {}, i => {
+      if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') {
+        splitHeightCalls++;
+        return splitHeightCalls === 1 ? { number: '0x9', hash: h10, timestamp: '0x64' } : b10;
+      }
+      return undefined;
+    });
+    try {
+      const r = await rSplitHeight.reader.receipt(binding, expectedTx);
+      assert.equal(r.ok === false && r.error.code === 'INTEGRITY_FAILURE', true, `${tag}: canonical header height mismatch -> INTEGRITY_FAILURE`);
+    } finally {
+      rSplitHeight.reader.dispose();
+    }
+
     // H17 (R95): receipt final #recheck drift (1st 0xa=b10 for inclusion, 2nd 0xa=hFork for #recheck)!
     let recheck0xaCalls = 0;
     const rRecheckDrift = mkReceiptReader({}, {}, i => {
@@ -2230,6 +2302,11 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
     });
     assert.equal(refOk.ok && refOk.value.payer === buyer, true, `${tag}: settlement(refunded) succeeds at timestamp===expiry with buyer payer`);
 
+    const txAt8 = {
+      receiptOv: { blockNumber: '0x8', blockHash: h8 },
+      txOv: { blockNumber: '0x8', blockHash: h8 },
+      logs: [{ ...baseLog, blockNumber: '0x8', blockHash: h8 }],
+    };
     const txAt9 = {
       receiptOv: { blockNumber: '0x9', blockHash: h9 },
       txOv: { blockNumber: '0x9', blockHash: h9 },
@@ -2240,6 +2317,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       { ...baseLog, logIndex: hexQty(65) },
     ];
     let split0x9Calls = 0;
+    let split0x9HashCalls = 0;
     let settleRecheckCalls = 0;
 
     // Settlement refusals!
@@ -2273,7 +2351,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       ['wrong-log-txIndex', { logs: [{ ...baseLog, transactionIndex: '0x3' }] }, 'INTEGRITY_FAILURE'],
       ['too-many-log-topics', { logs: [{ ...baseLog, topics: Array.from({ length: 5 }, () => `0x${randHex(rng, 32)}`) }] }, 'INTEGRITY_FAILURE'],
       ['wrong-observed-hash', { observed: { ...observed10, hash: hFork } }, 'INTEGRITY_FAILURE'],
-      ['wrong-observed-time-at-head', { observed: { ...observed10, timestampSeconds: '99' } }, 'INTEGRITY_FAILURE'],
+      ['wrong-observed-time-at-head', { ...txAt9, observed: { ...observed10, timestampSeconds: '99' }, previous: { ...observed10, timestampSeconds: '99' } }, 'INTEGRITY_FAILURE'],
       ['observed-above-head', { observed: { ...observed10, height: '11' } }, 'INTEGRITY_FAILURE'],
       ['headTime-lt-observed-time', {
         ...txAt9,
@@ -2281,12 +2359,12 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
         previous: { ...prior9, timestampSeconds: '101' },
         extraHandle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9' ? { number: '0x9', hash: h9, timestamp: '0x65' } : undefined),
       }, 'INTEGRITY_FAILURE'],
-      ['prior-hist-hash-mismatch', { ...txAt9, previous: { ...prior9, hash: hFork } }, 'INTEGRITY_FAILURE'],
-      ['prior-hist-time-mismatch', { ...txAt9, previous: { ...prior9, timestampSeconds: '89' } }, 'INTEGRITY_FAILURE'],
+      ['prior-hist-hash-mismatch', { ...txAt8, previous: { ...prior9, hash: hFork } }, 'INTEGRITY_FAILURE'],
+      ['prior-hist-time-mismatch', { ...txAt8, previous: { ...prior9, timestampSeconds: '89' } }, 'INTEGRITY_FAILURE'],
       ['prior-eq-obs-hash-mismatch', { ...txAt9, observed: observed10, previous: { ...observed10, hash: hFork } }, 'INTEGRITY_FAILURE'],
       ['prior-eq-obs-time-mismatch', { ...txAt9, observed: observed10, previous: { ...observed10, timestampSeconds: '99' } }, 'INTEGRITY_FAILURE'],
       ['prior-lt-obs-time-inversion', {
-        ...txAt9,
+        ...txAt8,
         observed: { height: '10', hash: h10, timestampSeconds: '95', codeKeccak256: codeHash },
         previous: { height: '9', hash: h9, timestampSeconds: '100', codeKeccak256: codeHash },
         extraHandle: i => {
@@ -2297,7 +2375,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
         },
       }, 'INTEGRITY_FAILURE'],
       ['prior-gt-obs-time-inversion', {
-        ...txAt9,
+        ...txAt8,
         observed: { height: '9', hash: h9, timestampSeconds: '100', codeKeccak256: codeHash },
         previous: { height: '10', hash: h10, timestampSeconds: '95', codeKeccak256: codeHash },
         extraHandle: i => {
@@ -2308,7 +2386,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
         },
       }, 'INTEGRITY_FAILURE'],
       ['predates-fail-late-tx-vs-prior', { previous: prior9 }, 'INTEGRITY_FAILURE'],
-      ['predates-fail-late-tx-vs-obs', { observed: prior9, previous: prior9 }, 'INTEGRITY_FAILURE'],
+      ['predates-fail-late-tx-vs-obs', { observed: prior9, previous: observed10 }, 'INTEGRITY_FAILURE'],
       ['predates-same-height-split-time', {
         ...txAt9,
         observed: prior9,
@@ -2317,6 +2395,20 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
           if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9') {
             split0x9Calls++;
             return split0x9Calls === 1 ? b9 : { number: '0x9', hash: h9, timestamp: '0x5b' };
+          }
+          return undefined;
+        },
+      }, 'INTEGRITY_FAILURE'],
+      ['predates-same-height-split-hash', {
+        observed: prior9,
+        previous: prior9,
+        receiptOv: { blockNumber: '0x9', blockHash: hFork },
+        txOv: { blockNumber: '0x9', blockHash: hFork },
+        logs: [{ ...baseLog, blockNumber: '0x9', blockHash: hFork }],
+        extraHandle: i => {
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9') {
+            split0x9HashCalls++;
+            return split0x9HashCalls === 1 ? b9 : { number: '0x9', hash: hFork, timestamp: '0x5a' };
           }
           return undefined;
         },
