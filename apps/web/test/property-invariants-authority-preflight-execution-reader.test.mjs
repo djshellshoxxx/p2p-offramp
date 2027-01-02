@@ -2488,6 +2488,8 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       const callsBeforeDrain = m.calls.length;
       for (let i = 0; i < 3; i++) gates[i].resolve('0x7a69');
       gates[4].resolve('0x7a69');
+      // Drain async continuations of aborted/disposed physical RPCs before asserting zero follow-up calls.
+      for (let t = 0; t < 8; t++) await (async () => {})();
       assert.equal(m.calls.length, callsBeforeDrain, `${tag}: drained late responses issue zero follow-up RPCs`);
     } finally {
       m.reader.dispose();
