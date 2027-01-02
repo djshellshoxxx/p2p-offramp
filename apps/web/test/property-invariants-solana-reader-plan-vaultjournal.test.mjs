@@ -7,6 +7,7 @@ import { encodeBase64url } from '../../../packages/schemas/index.ts';
 import { base58Encode, decodeKey, findProgramAddress } from '../../../contracts/solana/vectors/derive.mjs';
 import {
   associatedTokenAddress,
+  ATA_PROGRAM_ID,
   CLOCK_SYSVAR_ID,
   LOADER_V3_ID,
   RENT_SYSVAR_ID,
@@ -448,7 +449,7 @@ function makeCluster(terms, o = {}) {
           skipPreflight: options.skipPreflight,
           maxRetries: options.maxRetries,
         };
-        cluster.sendCalls.push({ wireBase64, options, rpcOptions: rpcOpts });
+        cluster.sendCalls.push({ wireBase64, options });
         const params = [wireBase64, rpcOpts];
         cluster.sent.push(params);
         return cluster.lastSentSignature();
@@ -507,7 +508,7 @@ function makeVaultPort(o = {}) {
   let liveSession = { ...session };
   let revokeFn = null;
   let leaseDisposed = false;
-  const calls = { read: 0, commit: 0, commits: [] };
+  const calls = { read: 0, commit: 0 };
   const hooks = {
     onCapture: o.onCapture ?? null,
     onRead: o.onRead ?? null,
@@ -540,7 +541,6 @@ function makeVaultPort(o = {}) {
     },
     async commit(sessionId, expectedRevision, ops, signal, guard) {
       calls.commit++;
-      calls.commits.push({ sessionId, expectedRevision, ops: structuredClone(ops), signal });
       if (hooks.onCommit) {
         const v = await hooks.onCommit(sessionId, expectedRevision, ops, signal, guard);
         if (v !== undefined) return v;
@@ -660,8 +660,12 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     );
   }
   for (const okTimeout of [1, 60_000]) {
-    const r = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: okTimeout });
-    r.dispose();
+    let r = null;
+    try {
+      r = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: okTimeout });
+    } finally {
+      r?.dispose();
+    }
   }
   // Bad freezeAuthorityPermits refused by constructor!
   assert.throws(
@@ -673,10 +677,14 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
   // 2. #run signal validation, addEventListener throw cleanup, pre-aborted, mid-flight abort, timeout, concurrency cap, thenable boxing, disposal!
   const reader = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
   try {
-    // Non-AbortSignal & throwing signal getter -> INVALID_INPUT with 0 RPC calls!
+    // Non-AbortSignal (including duck-typed fake AbortSignals) & throwing signal getter -> INVALID_INPUT with 0 RPC calls!
     const calls0 = cluster.calls.length;
+    const duckFalse = { aborted: false, addEventListener() {}, removeEventListener() {} };
+    const duckTrue = { aborted: true, addEventListener() {}, removeEventListener() {} };
     assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID, {})).error.code, 'INVALID_INPUT', `${tag}: non-AbortSignal -> INVALID_INPUT`);
     assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID, 'sig')).error.code, 'INVALID_INPUT', `${tag}: string signal -> INVALID_INPUT`);
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID, duckFalse)).error.code, 'INVALID_INPUT', `${tag}: duck-typed non-aborted signal -> INVALID_INPUT`);
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID, duckTrue)).error.code, 'INVALID_INPUT', `${tag}: duck-typed aborted signal -> INVALID_INPUT`);
     const badReq = { generation: 0, requestSequence: 1 };
     Object.defineProperty(badReq, 'signal', { get() { throw new Error('signal-trap'); } });
     assert.equal((await reader.read(bindingOf(terms), badReq, terms)).error.code, 'INVALID_INPUT', `${tag}: throwing request.signal getter -> INVALID_INPUT`);
@@ -789,23 +797,35 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     const gmaCall = cluster.calls.slice(callsBeforeFloorCheck).find(c => c.method === 'getMultipleAccounts');
     assert.equal(gmaCall.params[1].minContextSlot, 400, `${tag}: failed trailing genesis did not advance floor beyond 400`);
 
-    // Floor regression (slot < 410) -> INTEGRITY_FAILURE!
-    cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 409 }, value: [null, null, null] } : undefined;
-    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: context.slot < floor -> INTEGRITY_FAILURE`);
-
-    // getMultipleAccounts structural faults: array context, extra-prop value array, subclass array, wrong length, getter element!
-    class SubArr extends Array {}
     const acc0 = structuredClone(cluster.world.accounts.get(PROGRAM));
     const acc1 = structuredClone(cluster.world.accounts.get(PROGRAM_DATA));
     const acc2 = structuredClone(cluster.world.accounts.get(CLOCK_SYSVAR_ID));
+
+    // Valid account omitting optional `space` field succeeds at exact slot === floor (410)!
+    const { space: _omittedSpace, ...noSpaceAcc0 } = acc0;
+    cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [noSpaceAcc0, acc1, acc2] } : undefined;
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).ok, true, `${tag}: valid account omitting optional space field succeeds`);
+
+    // Floor regression (slot < 410) with otherwise 100% VALID accounts at slot 409 -> INTEGRITY_FAILURE with 0 getBlock calls!
+    const callsBeforeFloorReg = cluster.calls.length;
+    const valid409 = [acc0, acc1, account(clockBytes(409, CHAIN_TIME), SYSVAR_OWNER_ID)];
+    cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 409 }, value: valid409 } : undefined;
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: context.slot < floor with valid accounts -> INTEGRITY_FAILURE`);
+    assert.equal(cluster.calls.slice(callsBeforeFloorReg).filter(c => c.method === 'getBlock').length, 0, `${tag}: slot < floor fails before getBlock`);
+
+    // getMultipleAccounts structural faults: fn resp, array context, proto-array non-array, extra-prop value array, subclass array, wrong length, getter element, Proxy len-4 short-circuit!
+    class SubArr extends Array {}
     const valid3 = [acc0, acc1, acc2];
     const extraProp3 = Object.assign([...valid3], { extra: 1 });
     const sub3 = new SubArr(...valid3);
+    const protoArr3 = Object.assign(Object.create(Array.prototype), { 0: acc0, 1: acc1, 2: acc2, length: 3 });
     const getterElem3 = [acc0, acc1];
     Object.defineProperty(getterElem3, '2', { enumerable: true, get() { return acc2; } });
     for (const [label, badGma] of [
+      ['fn-resp', Object.assign(() => {}, { context: { slot: 410 }, value: valid3 })],
       ['array-ctx', { context: Object.assign([], { slot: 410 }), value: valid3 }],
       ['non-array-val', { context: { slot: 410 }, value: {} }],
+      ['proto-arr-non-array', { context: { slot: 410 }, value: protoArr3 }],
       ['extra-prop-val', { context: { slot: 410 }, value: extraProp3 }],
       ['subarray-val', { context: { slot: 410 }, value: sub3 }],
       ['getter-elem-val', { context: { slot: 410 }, value: getterElem3 }],
@@ -819,6 +839,16 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
       cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? badGma : undefined;
       assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: getMultipleAccounts fault (${label}) -> INTEGRITY_FAILURE`);
     }
+    let ownKeysCalls = 0;
+    const len4Proxy = new Proxy([acc0, acc1, acc2, acc0], {
+      ownKeys(target) {
+        ownKeysCalls++;
+        return Reflect.ownKeys(target);
+      },
+    });
+    cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: len4Proxy } : undefined;
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: length > maximum array refused`);
+    assert.equal(ownKeysCalls, 0, `${tag}: length > maximum rejected before Reflect.ownKeys`);
 
     // checkIdentity faults: non-exec program, wrong program pointer, wrong programData owner/hash/deploySlot > slot, wrong clock slot/negative ts!
     const badPtr = account(programBytes(key('wrong-progdata')), LOADER_V3_ID, { executable: true });
@@ -842,6 +872,16 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     ]) {
       cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: vals } : undefined;
       assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: checkIdentity fault (${label}) -> INTEGRITY_FAILURE`);
+    }
+    // Fresh reader (no pinned deploySlot) MUST still reject deploySlot > slot inside checkIdentity before getBlock!
+    const rFreshDeploy = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
+    try {
+      const callsBeforeFreshDeploy = cluster.calls.length;
+      cluster.handle = async inp => inp.method === 'getMultipleAccounts' ? { context: { slot: 410 }, value: [acc0, badProgDataSlot, acc2] } : undefined;
+      assert.equal((await rFreshDeploy.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: fresh reader rejects deploySlot > slot`);
+      assert.equal(cluster.calls.slice(callsBeforeFreshDeploy).filter(c => c.method === 'getBlock').length, 0, `${tag}: deploySlot > slot fails before getBlock`);
+    } finally {
+      rFreshDeploy.dispose();
     }
 
     // #confirm block faults: null block, height > slot, parent >= slot, 2nd getBlock hash/height/parent mismatch!
@@ -870,20 +910,49 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
       assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: 2nd getBlock disagreement (${label}) -> INTEGRITY_FAILURE`);
     }
 
-    // Exact slot=0 && parent=0 genesis-slot boundary accepted!
-    const clusterZero = makeCluster(terms, { slot: 0, deploySlot: 0 });
+    // Overlapping concurrent reads: older Read A completing after newer Read B must NOT regress floor below 420!
+    const readAIn = deferred();
+    const readAHold = deferred();
+    let pausedA = false;
+    cluster.handle = async inp => {
+      if (inp.method === 'getBlock' && inp.params[0] === 410 && !pausedA) {
+        pausedA = true;
+        readAIn.resolve();
+        await readAHold.promise;
+      }
+      return undefined;
+    };
+    const readAP = reader.validateLive(NETWORK_ID, DEPLOYMENT_ID);
+    await readAIn.promise;
+    cluster.advance(10); // slot 420
+    const readB = await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID);
+    assert.equal(readB.ok && readB.value.height === '420', true, `${tag}: overlapping Read B completes at slot 420`);
+    readAHold.resolve();
+    const readA = await readAP;
+    assert.equal(readA.ok && readA.value.height === '410', true, `${tag}: overlapping Read A completes at slot 410`);
+    cluster.handle = null;
+    const callsBeforeC = cluster.calls.length;
+    const readC = await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID);
+    const gmaC = cluster.calls.slice(callsBeforeC).find(c => c.method === 'getMultipleAccounts');
+    assert.equal(readC.ok && gmaC.params[1].minContextSlot === 420, true, `${tag}: older concurrent read did not regress floor below 420`);
+
+    // Exact slot=0 && parent=0 && time=0 genesis-slot boundary accepted, and slot=0 with parent=1 rejected!
+    const clusterZero = makeCluster(terms, { slot: 0, deploySlot: 0, time: 0 });
     const readerZero = new SolanaChainReader({ rpc: clusterZero.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
     try {
       const zRes = await readerZero.validateLive(NETWORK_ID, DEPLOYMENT_ID);
-      assert.equal(zRes.ok && zRes.value.height === '0' && zRes.value.blockHeight === '0', true, `${tag}: slot=0 && parent=0 boundary accepted`);
+      assert.equal(zRes.ok && zRes.value.height === '0' && zRes.value.blockHeight === '0' && zRes.value.timestampSeconds === '0', true, `${tag}: slot=0 && parent=0 && time=0 boundary accepted`);
       // First read must NOT pass minContextSlot!
       const zGma = clusterZero.calls.find(c => c.method === 'getMultipleAccounts');
       assert.equal('minContextSlot' in zGma.params[1], false, `${tag}: initial read before floor omits minContextSlot`);
+      // At slot=0, parentSlot=1 MUST fail!
+      clusterZero.handle = async inp => inp.method === 'getBlock' ? { blockhash: clusterZero.hashOf(0), blockHeight: 0, parentSlot: 1 } : undefined;
+      assert.equal((await readerZero.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'INTEGRITY_FAILURE', `${tag}: slot=0 with parentSlot=1 -> INTEGRITY_FAILURE`);
     } finally {
       readerZero.dispose();
     }
 
-    // dispose() aborts in-flight jobs and refuses subsequent calls with 0 RPC calls!
+    // dispose() aborts in-flight jobs and refuses subsequent calls (even with invalid signal) as CANCELLED with 0 RPC calls!
     const dispIn = deferred();
     const dispHold = deferred();
     let dispSig = null;
@@ -901,7 +970,7 @@ test('PBT: SolanaChainReader constructor, concurrency, signal/abort/timeout, anc
     dispHold.resolve();
     assert.equal((await inFlightP).error.code, 'CANCELLED', `${tag}: in-flight job on dispose() -> CANCELLED`);
     const callsAfterDisp = cluster.calls.length;
-    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID)).error.code, 'CANCELLED', `${tag}: post-dispose validateLive -> CANCELLED`);
+    assert.equal((await reader.validateLive(NETWORK_ID, DEPLOYMENT_ID, {})).error.code, 'CANCELLED', `${tag}: post-dispose validateLive with invalid signal still -> CANCELLED`);
     assert.equal(cluster.calls.length, callsAfterDisp, `${tag}: post-dispose made 0 RPC calls`);
   } finally {
     reader.dispose();
@@ -933,11 +1002,26 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await natReader.read(bindingOf(natTerms), req(-1, 0), natTerms)).error.code, 'INVALID_INPUT', `${tag}: negative requestSequence -> INVALID_INPUT`);
     assert.equal((await natReader.read(bindingOf(natTerms), req(1.5, 0), natTerms)).error.code, 'INVALID_INPUT', `${tag}: float requestSequence -> INVALID_INPUT`);
 
-    // Absent escrow -> occupant 'none', payout 'not-applicable', branded snapshot!
+    // Absent escrow -> occupant 'none', payout 'not-applicable', deeply frozen branded snapshot!
     const absentRes = await natReader.read(bindingOf(natTerms), req(1), natTerms);
-    assert.equal(absentRes.ok && isSolanaEscrowSnapshot(absentRes.value) && absentRes.value.occupant === 'none' && absentRes.value.escrow === null && absentRes.value.custody === null && absentRes.value.payout === 'not-applicable', true, `${tag}: absent native escrow read ok`);
+    assert.equal(
+      absentRes.ok && isSolanaEscrowSnapshot(absentRes.value) &&
+        Object.isFrozen(absentRes.value) && Object.isFrozen(absentRes.value.observation) &&
+        Object.isFrozen(absentRes.value.live) && absentRes.value.occupant === 'none' &&
+        absentRes.value.escrow === null && absentRes.value.custody === null && absentRes.value.payout === 'not-applicable',
+      true,
+      `${tag}: absent native escrow read ok & deeply frozen`,
+    );
     assert.equal(isSolanaEscrowSnapshot({ ...absentRes.value }), false, `${tag}: cloned snapshot not branded`);
     assert.equal(isSolanaEscrowSnapshot(null), false, `${tag}: null not branded`);
+
+    // Invalid reader clock (now: () => -1) -> INVALID_INPUT!
+    const rNegNow = new SolanaChainReader({ rpc: natCluster.rpc, registry, timeoutMs: 2_000, now: () => -1 });
+    try {
+      assert.equal((await rNegNow.read(bindingOf(natTerms), req(1), natTerms)).error.code, 'INVALID_INPUT', `${tag}: negative reader now() -> INVALID_INPUT`);
+    } finally {
+      rNegNow.dispose();
+    }
 
     // readValidated returns ChainObservation directly and propagates errors!
     const valOk = await natReader.readValidated(bindingOf(natTerms), req(2), natTerms);
@@ -946,12 +1030,14 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await natReader.readValidated(bindingOf(natTerms), req(3), natTerms)).error.code, 'WRONG_CHAIN', `${tag}: readValidated propagates error`);
     natCluster.handle = null;
 
-    // Pre-init system-prefunded donation (0-byte SystemProgram account) -> occupant 'system-prefunded', escrow null!
+    // Pre-init system-prefunded donation (0-byte non-executable SystemProgram account) -> occupant 'system-prefunded', escrow null; executable 0-byte SystemProgram -> INTEGRITY_FAILURE!
     natCluster.world.accounts.set(natCluster.escrow.address, account(new Uint8Array(0), SYSTEM_PROGRAM_ID, { lamports: 50_000 }));
     const sysPre = await natReader.read(bindingOf(natTerms), req(4), natTerms);
     assert.equal(sysPre.ok && sysPre.value.occupant === 'system-prefunded' && sysPre.value.escrow === null, true, `${tag}: system-prefunded occupant classified`);
+    natCluster.world.accounts.set(natCluster.escrow.address, account(new Uint8Array(0), SYSTEM_PROGRAM_ID, { executable: true, lamports: 50_000 }));
+    assert.equal((await natReader.read(bindingOf(natTerms), req(4), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: executable 0-byte SystemProgram escrow -> INTEGRITY_FAILURE`);
 
-    // classifyEscrow faults: wrong owner, executable, wrong length, wrong seller/nonce/bump, CONFLICT (same seat different termsHash), buyer/amount/deadline mismatch!
+    // classifyEscrow faults: wrong owner, executable, non-boolean executable=0, wrong length, wrong seller/nonce/bump, CONFLICT (same seat different termsHash), buyer/assetKind/amount/deadline mismatch!
     const amountNum = Number(natTerms.amountBaseUnits);
     const putEsc = (data, opts = {}) => {
       natCluster.world.accounts.set(natCluster.escrow.address, account(data, opts.owner ?? PROGRAM, {
@@ -963,10 +1049,17 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await natReader.read(bindingOf(natTerms), req(5), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: escrow wrong owner -> INTEGRITY_FAILURE`);
     putEsc(escrowBytes(natTerms), { executable: true });
     assert.equal((await natReader.read(bindingOf(natTerms), req(6), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: executable escrow -> INTEGRITY_FAILURE`);
+    natCluster.world.accounts.set(natCluster.escrow.address, {
+      ...account(escrowBytes(natTerms), PROGRAM, { lamports: amountNum + RENT_MIN }),
+      executable: 0,
+    });
+    assert.equal((await natReader.read(bindingOf(natTerms), req(6), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: non-boolean executable=0 escrow -> INTEGRITY_FAILURE`);
     putEsc(new Uint8Array(221));
     assert.equal((await natReader.read(bindingOf(natTerms), req(7), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: 221-byte escrow -> INTEGRITY_FAILURE`);
     putEsc(escrowBytes(natTerms, { seller: key('other-seller') }));
     assert.equal((await natReader.read(bindingOf(natTerms), req(8), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: escrow wrong seller -> INTEGRITY_FAILURE`);
+    putEsc(escrowBytes(natTerms, { sellerNonce: 'e'.repeat(64) }));
+    assert.equal((await natReader.read(bindingOf(natTerms), req(8), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: escrow wrong sellerNonce -> INTEGRITY_FAILURE`);
     putEsc(escrowBytes(natTerms, { escrowBump: (natCluster.escrow.bump + 1) & 0xff }));
     assert.equal((await natReader.read(bindingOf(natTerms), req(9), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: escrow wrong bump -> INTEGRITY_FAILURE`);
     // Same seller + sellerNonce + bump, different termsHash -> CONFLICT!
@@ -974,6 +1067,7 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await natReader.read(bindingOf(natTerms), req(10), natTerms)).error.code, 'CONFLICT', `${tag}: PDA consumed by different termsHash -> CONFLICT`);
     for (const [label, mut] of [
       ['buyer', { buyer: key('wrong-buyer') }],
+      ['assetKind', { kind: 2, mint: MINT, tokenProgram: SPL_PROGRAM_ID, vaultBump: 0 }],
       ['amount', { amount: String(amountNum + 1) }],
       ['deadline', { deadline: String(Number(natTerms.escrowExpirySeconds) + 1) }],
     ]) {
@@ -1013,16 +1107,29 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     const paidShort = await natReader.read(bindingOf(natTerms), req(16), natTerms);
     assert.equal(paidShort.ok && paidShort.value.custody.principalHeld === '0' && paidShort.value.custody.payoutBlockedBy.length === 0, true, `${tag}: paidOut native escrow clears rent-shortfall`);
 
-    // Surplus calculation when unpaid lamports = principal + RENT_MIN + 777!
+    // Surplus calculation when unpaid lamports = principal + RENT_MIN + 777 & deepFreeze on custody!
     natCluster.setEscrow({ state: 1, paid: 0 }, amountNum + RENT_MIN + 777);
     const surpRes = await natReader.read(bindingOf(natTerms), req(17), natTerms);
-    assert.equal(surpRes.ok && surpRes.value.custody.surplus === '777' && surpRes.value.custody.payoutBlockedBy.length === 0, true, `${tag}: native surplus computed exactly`);
+    assert.equal(
+      surpRes.ok && Object.isFrozen(surpRes.value) && Object.isFrozen(surpRes.value.custody) &&
+        Object.isFrozen(surpRes.value.custody.payoutBlockedBy) && surpRes.value.custody.surplus === '777' &&
+        surpRes.value.custody.payoutBlockedBy.length === 0,
+      true,
+      `${tag}: native surplus computed exactly & custody deeply frozen`,
+    );
 
-    // readPayout (native): released unpaid -> pending===buyer; refunded unpaid -> pending===seller; paidOut -> all null; shallowAccount validation & lamports clamping!
-    natCluster.world.accounts.set(buyer.address, account(new Uint8Array(1), SYSTEM_PROGRAM_ID, { lamports: 1e20 })); // 1 byte -> '==' padding; huge lamports clamped!
+    // readPayout (native): released unpaid -> pending===buyer; refunded unpaid -> pending===seller; paidOut -> all null; shallowAccount validation & lamports clamping (1e21 -> MAX_SAFE_INTEGER)!
+    natCluster.world.accounts.set(buyer.address, account(new Uint8Array(1), SYSTEM_PROGRAM_ID, { lamports: 1e21 })); // 1 byte -> '==' padding; 1e21 ('1e+21') MUST be clamped to MAX_SAFE_INTEGER!
     natCluster.world.accounts.set(seller.address, account(new Uint8Array(2), SYSTEM_PROGRAM_ID, { lamports: 500_000 })); // 2 bytes -> '=' padding!
     const rpRel = await natReader.readPayout(bindingOf(natTerms), req(18), natTerms);
-    assert.equal(rpRel.ok && isSolanaEscrowSnapshot(rpRel.value.snapshot) && rpRel.value.pending === rpRel.value.buyer && rpRel.value.buyer !== null && rpRel.value.seller !== null, true, `${tag}: native readPayout released sets pending===buyer`);
+    assert.equal(
+      rpRel.ok && Object.isFrozen(rpRel.value) && Object.isFrozen(rpRel.value.snapshot) &&
+        Object.isFrozen(rpRel.value.buyer) && Object.isFrozen(rpRel.value.seller) &&
+        isSolanaEscrowSnapshot(rpRel.value.snapshot) && rpRel.value.pending === rpRel.value.buyer &&
+        rpRel.value.buyer !== null && rpRel.value.seller !== null,
+      true,
+      `${tag}: native readPayout released sets pending===buyer, clamps 1e21 & deeply freezes result`,
+    );
 
     natCluster.setEscrow({ state: 2, paid: 0 });
     const rpRef = await natReader.readPayout(bindingOf(natTerms), req(19), natTerms);
@@ -1030,14 +1137,33 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
 
     natCluster.setEscrow({ state: 0, paid: 0 });
     const rpFund = await natReader.readPayout(bindingOf(natTerms), req(20), natTerms);
-    assert.equal(rpFund.ok && rpFund.value.pending === null && rpFund.value.buyer !== null && rpFund.value.seller !== null, true, `${tag}: native readPayout funded has pending=null`);
+    assert.equal(
+      rpFund.ok && rpFund.value.snapshot.payout === 'not-applicable' && rpFund.value.pending === null &&
+        rpFund.value.buyer !== null && rpFund.value.seller !== null,
+      true,
+      `${tag}: native readPayout funded has payout=not-applicable & pending=null`,
+    );
+
+    // shallowAccount boundary accepts: lamports === 0 and exact MAX_ACCOUNT_BYTES (10 MiB)!
+    natCluster.world.accounts.set(buyer.address, account(new Uint8Array(0), SYSTEM_PROGRAM_ID, { lamports: 0 }));
+    assert.equal((await natReader.readPayout(bindingOf(natTerms), req(20), natTerms)).ok, true, `${tag}: shallowAccount accepts lamports === 0`);
+    natCluster.world.accounts.set(buyer.address, {
+      ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID),
+      data: [`${'A'.repeat(13_981_014)}==`, 'base64'],
+      space: 10 * 1024 * 1024,
+    });
+    assert.equal((await natReader.readPayout(bindingOf(natTerms), req(20), natTerms)).ok, true, `${tag}: shallowAccount accepts exact MAX_ACCOUNT_BYTES (10 MiB)`);
 
     // shallowAccount refusal matrix on buyer wallet!
     for (const [label, badAcc] of [
       ['non-obj', 'bad'],
+      ['non-bool-exec', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), executable: 0 }],
       ['neg-lamports', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), lamports: -1 }],
       ['float-lamports', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), lamports: 1.5 }],
-      ['space-over-10m', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), space: 10 * 1024 * 1024 + 1 }],
+      ['bad-enc', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), data: ['', 'utf8'], space: 0 }],
+      ['short-data', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), data: [''], space: 0 }],
+      ['non-str-data', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), data: [123, 'base64'], space: 0 }],
+      ['space-over-10m-matching-b64', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), data: [`${'A'.repeat(13_981_015)}=`, 'base64'], space: 10 * 1024 * 1024 + 1 }],
       ['bad-b64-mod4', { ...account(new Uint8Array(0), SYSTEM_PROGRAM_ID), data: ['abc', 'base64'], space: 2 }],
       ['space-b64-mismatch', { ...account(new Uint8Array(3), SYSTEM_PROGRAM_ID), space: 2 }],
     ]) {
@@ -1048,6 +1174,25 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     natCluster.setEscrow({ state: 2, paid: 1 });
     const rpPaid = await natReader.readPayout(bindingOf(natTerms), req(22), natTerms);
     assert.equal(rpPaid.ok && rpPaid.value.buyer === null && rpPaid.value.seller === null && rpPaid.value.pending === null, true, `${tag}: readPayout paidOut returns all null plans`);
+
+    // On paidOut readPayout (where payoutPlans skips accounts[5..6]), #anchor MUST still reject truncated value array (5 vs 7) and getter at unread index 5!
+    natCluster.handle = async inp => {
+      if (inp.method !== 'getMultipleAccounts') return undefined;
+      const full = inp.params[0].map(a => natCluster.world.accounts.has(a) ? structuredClone(natCluster.world.accounts.get(a)) : null);
+      return { context: { slot: natCluster.world.slot }, value: full.slice(0, 5) };
+    };
+    assert.equal((await natReader.readPayout(bindingOf(natTerms), req(22), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: paidOut readPayout rejects truncated accounts array (5 vs 7)`);
+
+    let idx5GetterHits = 0;
+    natCluster.handle = async inp => {
+      if (inp.method !== 'getMultipleAccounts') return undefined;
+      const full = inp.params[0].map(a => natCluster.world.accounts.has(a) ? structuredClone(natCluster.world.accounts.get(a)) : null);
+      Object.defineProperty(full, '5', { enumerable: true, configurable: true, get() { idx5GetterHits++; return null; } });
+      return { context: { slot: natCluster.world.slot }, value: full };
+    };
+    assert.equal((await natReader.readPayout(bindingOf(natTerms), req(22), natTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: paidOut readPayout rejects getter at unread index 5`);
+    assert.equal(idx5GetterHits, 0, `${tag}: unread index 5 getter never invoked`);
+    natCluster.handle = null;
 
     // payoutRegressed exact matrix!
     natCluster.advance(5);
@@ -1065,15 +1210,17 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
 
   // 2. SPL read & readPayout: decimals mismatch, freezeAuthority pre-funding policy vs existing escrow exit, vault absent/system-empty/corrupt/frozen/paidOut, canonical ATA decode!
   const splCluster = makeCluster(splTerms, { absent: true, mintOptions: { decimals: 6, freezeAuthority: FREEZE_AUTH } });
-  const splReaderNoPermit = new SolanaChainReader({ rpc: splCluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
-  const splReaderPermitted = new SolanaChainReader({
-    rpc: splCluster.rpc,
-    registry,
-    timeoutMs: 2_000,
-    now: () => 5_000,
-    freezeAuthorityPermits: [{ mint: MINT, freezeAuthority: FREEZE_AUTH }],
-  });
+  let splReaderNoPermit = null;
+  let splReaderPermitted = null;
   try {
+    splReaderNoPermit = new SolanaChainReader({ rpc: splCluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
+    splReaderPermitted = new SolanaChainReader({
+      rpc: splCluster.rpc,
+      registry,
+      timeoutMs: 2_000,
+      now: () => 5_000,
+      freezeAuthorityPermits: [{ mint: MINT, freezeAuthority: FREEZE_AUTH }],
+    });
     // Absent escrow + mint with unpermitted freezeAuthority -> UNSUPPORTED_PROVIDER without permit, OK with exact permit!
     assert.equal((await splReaderNoPermit.read(bindingOf(splTerms), req(1), splTerms)).error.code, 'UNSUPPORTED_PROVIDER', `${tag}: absent SPL mint freezeAuthority without permit -> UNSUPPORTED_PROVIDER`);
     const permittedAbsent = await splReaderPermitted.read(bindingOf(splTerms), req(1), splTerms);
@@ -1084,8 +1231,9 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     assert.equal((await splReaderPermitted.read(bindingOf(splTerms), req(2), splTerms)).ok, true, `${tag}: absent SPL escrow allows system-empty vault PDA`);
     splCluster.world.accounts.set(splCluster.vault, account(tokenBytes({ owner: splCluster.escrow.address, amount: 0 }), SPL_PROGRAM_ID));
     assert.equal((await splReaderPermitted.read(bindingOf(splTerms), req(3), splTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: absent SPL escrow rejects occupied non-system vault`);
+    splCluster.world.accounts.delete(splCluster.vault); // restore clean absent vault before testing mint decimals mismatch!
 
-    // Mint decimals mismatch -> INTEGRITY_FAILURE!
+    // Mint decimals mismatch -> INTEGRITY_FAILURE (with clean absent vault so ONLY mint.decimals check fires)!
     splCluster.world.accounts.set(MINT, account(mintBytes({ decimals: 9 }), SPL_PROGRAM_ID));
     assert.equal((await splReaderPermitted.read(bindingOf(splTerms), req(4), splTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: SPL mint decimals mismatch -> INTEGRITY_FAILURE`);
     splCluster.world.accounts.set(MINT, account(mintBytes({ decimals: 6, freezeAuthority: FREEZE_AUTH }), SPL_PROGRAM_ID));
@@ -1105,6 +1253,12 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     const paidFrozen = await splReaderNoPermit.read(bindingOf(splTerms), req(6), splTerms);
     assert.equal(paidFrozen.ok && paidFrozen.value.custody.payoutBlockedBy.length === 0 && paidFrozen.value.custody.surplus === '50', true, `${tag}: paidOut frozen SPL escrow clears vault-frozen blocker`);
 
+    // SPL escrow mint mismatch (with vault ALSO matching otherMint so ONLY classifyEscrow escrow.mint !== terms.mint fires)!
+    const otherMint = key('other-escrow-mint');
+    splCluster.setEscrow({ state: 0, paid: 0, mint: otherMint });
+    splCluster.world.accounts.set(splCluster.vault, account(tokenBytes({ mint: otherMint, owner: splCluster.escrow.address, amount: Number(splTerms.amountBaseUnits) }), SPL_PROGRAM_ID));
+    assert.equal((await splReaderNoPermit.read(bindingOf(splTerms), req(6), splTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: SPL escrow wrong mint (even with matching vault mint) -> INTEGRITY_FAILURE`);
+
     // SPL vault integrity faults: missing vault, wrong mint, wrong owner, underfunded vault, wrong vaultBump!
     splCluster.setEscrow({ state: 0, paid: 0 });
     splCluster.world.accounts.delete(splCluster.vault);
@@ -1118,20 +1272,45 @@ test('PBT: SolanaChainReader classifyEscrow, native/SPL custody, freeze permits,
     splCluster.setEscrow({ state: 0, paid: 0, vaultBump: (vaultPda(splCluster.escrow.address).bump + 1) & 0xff });
     assert.equal((await splReaderNoPermit.read(bindingOf(splTerms), req(11), splTerms)).error.code, 'INTEGRITY_FAILURE', `${tag}: SPL escrow wrong vaultBump -> INTEGRITY_FAILURE`);
 
-    // SPL readPayout with buyer ATA present (165-byte SPL token account) & seller ATA absent!
+    // SPL readPayout with buyer ATA present (165-byte SPL token account) & seller ATA absent; unknown rent -> rentLamports === null; executable 165-byte SPL seller ATA skips decodeBase64!
     splCluster.setEscrow({ state: 1, paid: 0 });
     const buyerAta = associatedTokenAddress(buyer.address, MINT).address;
+    const sellerAta = associatedTokenAddress(seller.address, MINT).address;
     splCluster.world.accounts.set(buyerAta, account(tokenBytes({ owner: buyer.address, amount: 0 }), SPL_PROGRAM_ID));
     const splRp = await splReaderNoPermit.readPayout(bindingOf(splTerms), req(12), splTerms);
     assert.equal(
       splRp.ok && splRp.value.pending === splRp.value.buyer && splRp.value.buyer.kind === 'ready' &&
-        splRp.value.buyer.destination === buyerAta && splRp.value.seller.kind === 'create-ata-idempotent',
+        splRp.value.buyer.destination === buyerAta && splRp.value.seller.kind === 'create-ata-idempotent' &&
+        typeof splRp.value.seller.rentLamports === 'string',
       true,
-      `${tag}: SPL readPayout classifies existing buyer ATA & missing seller ATA`,
+      `${tag}: SPL readPayout classifies existing buyer ATA & missing seller ATA with rentLamports`,
+    );
+
+    // Unknown Rent sysvar threshold -> SPL seller create-ata-idempotent reports rentLamports === null!
+    splCluster.world.accounts.set(RENT_SYSVAR_ID, account(rentBytes(6960, '0000000000000840'), SYSVAR_OWNER_ID));
+    const splRpUnkRent = await splReaderNoPermit.readPayout(bindingOf(splTerms), req(13), splTerms);
+    assert.equal(
+      splRpUnkRent.ok && splRpUnkRent.value.seller.kind === 'create-ata-idempotent' && splRpUnkRent.value.seller.rentLamports === null,
+      true,
+      `${tag}: SPL readPayout unknown rent threshold sets seller.rentLamports === null`,
+    );
+    splCluster.world.accounts.set(RENT_SYSVAR_ID, account(rentBytes(), SYSVAR_OWNER_ID));
+
+    // Executable 165-byte SPL-owned seller ATA with non-base64 payload MUST NOT invoke decodeBase64 (classified blocked destination-not-spl-token)!
+    splCluster.world.accounts.set(sellerAta, {
+      ...account(new Uint8Array(165), SPL_PROGRAM_ID, { executable: true }),
+      data: ['!'.repeat(220), 'base64'],
+      space: 165,
+    });
+    const splRpExecAta = await splReaderNoPermit.readPayout(bindingOf(splTerms), req(14), splTerms);
+    assert.equal(
+      splRpExecAta.ok && splRpExecAta.value.seller.kind === 'blocked' && splRpExecAta.value.seller.reason === 'destination-not-spl-token',
+      true,
+      `${tag}: executable 165-byte SPL seller ATA skips decodeBase64 and reports destination-not-spl-token`,
     );
   } finally {
-    splReaderNoPermit.dispose();
-    splReaderPermitted.dispose();
+    splReaderNoPermit?.dispose();
+    splReaderPermitted?.dispose();
   }
 });
 
@@ -1206,6 +1385,7 @@ test('PBT: plan.ts readTrustedSnapshot, parseMargins, planFund/Release/Refund/Pa
     assert.equal(planFund(altNetTrade, trustAbsent.value, 'seller', MARGINS).error.code, 'INVALID_INPUT', `${tag}: checkedSnapshot refuses different networkId`);
     assert.equal(planFund(otherTrade, trustAbsent.value, 'seller', MARGINS).error.code, 'INVALID_INPUT', `${tag}: checkedSnapshot refuses different tradeId`);
     assert.equal(planFund({ ...natTrade }, trustAbsent.value, 'seller', MARGINS).error.code, 'INVALID_INPUT', `${tag}: checkedSnapshot refuses unbranded trade`);
+    assert.equal(planFund({ ...natTrade }, trustAbsent.value, 'buyer', MARGINS).error.code, 'INVALID_INPUT', `${tag}: checkedSnapshot refuses unbranded trade before payer UNAUTHORIZED`);
 
     // 3. planFund matrix: buyer UNAUTHORIZED, system-prefunded ALLOWED, D4 non-core capabilitiesHash UNSUPPORTED_PROVIDER, EXPIRED window, CONFLICT when funded!
     assert.equal(planFund(natTrade, trustAbsent.value, 'buyer', MARGINS).error.code, 'UNAUTHORIZED', `${tag}: planFund buyer -> UNAUTHORIZED`);
@@ -1318,6 +1498,7 @@ test('PBT: plan.ts readTrustedSnapshot, parseMargins, planFund/Release/Refund/Pa
     // verifyPlanMessage tamper refusals!
     const relMsg = compilePlan(relPlan, bh);
     await expectSolanaFailure(() => verifyPlanMessage({ ...natTrade }, 'release', 'funded', seller.address, relMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage unbranded trade -> INVALID_INPUT`);
+    await expectSolanaFailure(() => verifyPlanMessage({ ...natTrade }, 'release', 'funded', seller.address, new Uint8Array([0x80])), 'INVALID_INPUT', `${tag}: verifyPlanMessage unbranded trade with malformed bytes -> INVALID_INPUT before parseLegacyMessage`);
     await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'release', 'funded', buyer.address, relMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage wrong feePayer -> INVALID_INPUT`);
     await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'refund', 'funded', seller.address, relMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage swapped action -> INVALID_INPUT`);
     await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'payout', 'funded', seller.address, relMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage payout with funded expected -> INVALID_INPUT`);
@@ -1328,15 +1509,17 @@ test('PBT: plan.ts readTrustedSnapshot, parseMargins, planFund/Release/Refund/Pa
     const badTransferIx = { ...buildSystemTransfer(buyer.address, natTrade.escrow.address, 100n), data: new Uint8Array(8) };
     const badPayMsg = compileLegacyMessage(buyer.address, [badTransferIx, topUpPlan.instructions[1]], bh);
     await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'payout', 'released', buyer.address, badPayMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage rejects malformed SystemTransfer`);
-    // Two-signer message (numRequiredSignatures=2) -> INVALID_INPUT!
+    // Genuine 2-signer co-signed message (buyer feePayer + seller instruction signer -> identical rebuilt bytes, numRequiredSignatures=2) -> INVALID_INPUT!
+    const coSignMsg = compileLegacyMessage(buyer.address, [...relPlan.instructions], bh);
+    await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'release', 'funded', buyer.address, coSignMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage rejects co-signed 2-signer release message`);
     const twoSignerIx = { ...relPlan.instructions[0], accounts: [...relPlan.instructions[0].accounts, { pubkey: buyer.address, isWritable: false, isSigner: true }] };
     const twoSignerMsg = compileLegacyMessage(seller.address, [twoSignerIx], bh);
-    await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'release', 'funded', seller.address, twoSignerMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage rejects 2-signer message`);
+    await expectSolanaFailure(() => verifyPlanMessage(natTrade, 'release', 'funded', seller.address, twoSignerMsg), 'INVALID_INPUT', `${tag}: verifyPlanMessage rejects extra-signer message`);
   } finally {
     natReader.dispose();
   }
 
-  // 6. SPL planFund (default canonical ATA & custom source) + SPL planPayout (vaultFrozen CONFLICT, createAta true/false) + verifyPlanMessage round-trip!
+  // 6. SPL planFund (default canonical ATA & custom source) + SPL planPayout (vaultFrozen CONFLICT, createAta true/false for BOTH released->buyer & refunded->seller) + verifyPlanMessage round-trip!
   const splCluster = makeCluster(splTerms, { absent: true });
   const splReader = new SolanaChainReader({ rpc: splCluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
   try {
@@ -1352,20 +1535,41 @@ test('PBT: plan.ts readTrustedSnapshot, parseMargins, planFund/Release/Refund/Pa
     const splFroz = (await readTrustedSnapshot(splReader, splTrade, req(2))).value;
     assert.equal(planPayout(splTrade, splFroz, 'buyer').error.code, 'CONFLICT', `${tag}: SPL frozen vault blocks planPayout -> CONFLICT`);
 
-    // Unfrozen released SPL payout: createAta default true (2 ix) vs explicit false (1 ix)!
+    // Unfrozen released SPL payout: createAta default true (2 ix, targets buyer ATA) vs explicit false (1 ix)!
     splCluster.setEscrow({ state: 1, paid: 0, vaultFrozen: false });
     const splUnf = (await readTrustedSnapshot(splReader, splTrade, req(3))).value;
     const splPayAta = planPayout(splTrade, splUnf, 'buyer').value;
     const splPayNoAta = planPayout(splTrade, splUnf, 'buyer', { createAta: false }).value;
-    assert.equal(splPayAta.shape.createAta === true && splPayAta.instructions.length === 2, true, `${tag}: SPL planPayout default createAta=true (2 ix)`);
+    assert.equal(
+      splPayAta.shape.createAta === true && splPayAta.instructions.length === 2 &&
+        splPayAta.instructions[0].programId === ATA_PROGRAM_ID &&
+        splPayAta.instructions[0].accounts[2].pubkey === buyer.address &&
+        splPayAta.instructions[0].accounts[1].pubkey === associatedTokenAddress(buyer.address, MINT).address,
+      true,
+      `${tag}: SPL released planPayout createAta=true targets buyer & buyer canonical ATA`,
+    );
     assert.equal(splPayNoAta.shape.createAta === false && splPayNoAta.instructions.length === 1, true, `${tag}: SPL planPayout createAta=false (1 ix)`);
+
+    // Unfrozen refunded SPL payout: createAta default true (2 ix, targets seller ATA)!
+    splCluster.setEscrow({ state: 2, paid: 0, vaultFrozen: false });
+    const splRefSnap = (await readTrustedSnapshot(splReader, splTrade, req(4))).value;
+    const splRefAta = planPayout(splTrade, splRefSnap, 'seller').value;
+    assert.equal(
+      splRefAta.shape.outcome === 'refunded' && splRefAta.shape.createAta === true &&
+        splRefAta.instructions.length === 2 && splRefAta.instructions[0].programId === ATA_PROGRAM_ID &&
+        splRefAta.instructions[0].accounts[2].pubkey === seller.address &&
+        splRefAta.instructions[0].accounts[1].pubkey === associatedTokenAddress(seller.address, MINT).address,
+      true,
+      `${tag}: SPL refunded planPayout createAta=true targets seller & seller canonical ATA`,
+    );
 
     const bhSpl = splCluster.hashOf(splCluster.slot);
     for (const [label, p] of [
       ['spl-fund-default', splFundDef],
       ['spl-fund-custom', splFundCust],
-      ['spl-payout-ata', splPayAta],
-      ['spl-payout-no-ata', splPayNoAta],
+      ['spl-payout-released-ata', splPayAta],
+      ['spl-payout-released-no-ata', splPayNoAta],
+      ['spl-payout-refunded-ata', splRefAta],
     ]) {
       const m = compilePlan(p, bhSpl);
       assert.deepEqual(verifyPlanMessage(splTrade, p.action, p.expectedEscrowState, p.feePayer, m), p.shape, `${tag}: verifyPlanMessage round-trip (${label})`);
@@ -1401,11 +1605,16 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       ...opts,
     });
 
-    // 1. solanaJournalRecordId domain separation & invalid binding refusal!
+    // 1. solanaJournalRecordId domain separation (networkId, deploymentId & tradeId) & invalid binding refusal!
     const rid1 = solanaJournalRecordId(binding);
     const rid2 = solanaJournalRecordId(bindingOf(terms, { deploymentId: 'escrow-v1-alt' }));
     const rid3 = solanaJournalRecordId(bindingOf(terms, { networkId: 'solana-localnet-alt' }));
-    assert.equal(/^[0-9a-f]{32}$/.test(rid1) && rid1 !== rid2 && rid1 !== rid3 && rid2 !== rid3, true, `${tag}: solanaJournalRecordId 32-hex domain-separated`);
+    const rid4 = solanaJournalRecordId(bindingOf(terms, { tradeId: 'f'.repeat(64) }));
+    assert.equal(
+      /^[0-9a-f]{32}$/.test(rid1) && new Set([rid1, rid2, rid3, rid4]).size === 4,
+      true,
+      `${tag}: solanaJournalRecordId 32-hex domain-separated across deploymentId, networkId & tradeId`,
+    );
     await expectSolanaFailure(() => solanaJournalRecordId({ ...binding, chain: 'evm' }), 'INVALID_INPUT', `${tag}: solanaJournalRecordId refuses non-solana binding`);
 
     // 2. Constructor vaultValue error mapping across ALL mapped codes + QUOTA_EXCEEDED/REKEY_REQUIRED -> LIMIT_EXCEEDED + unknown -> UNAVAILABLE!
@@ -1466,28 +1675,74 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       assert.equal(vf.calls.commit, cBeforeMid, `${tag}: mid-read abort prevented commit`);
       vf.hooks.onRead = null;
 
-      // Session change (sessionId/profileId/revision) mid-read -> CONFLICT caught by SolanaVaultJournal guard()!
+      // Session change (sessionId/profileId/revision) mid-read -> CONFLICT caught by post-read guard() BEFORE vault.commit is invoked!
       for (const [label, patch] of [
         ['sessionId', { sessionId: 'sess-2' }],
         ['profileId', { profileId: 'b'.repeat(32) }],
         ['revision', { revision: 99 }],
       ]) {
         const prevSess = vf.getSession();
+        const commitsBefore = vf.calls.commit;
         vf.hooks.onRead = async () => {
           vf.setSession({ ...prevSess, ...patch });
           return { ok: true, value: null };
         };
         assert.equal((await vj.read(binding)).error.code, 'CONFLICT', `${tag}: mid-read session ${label} drift -> CONFLICT`);
+        assert.equal(vf.calls.commit, commitsBefore, `${tag}: mid-read ${label} drift aborted before vault.commit`);
         vf.hooks.onRead = null;
         vf.setSession(prevSess);
       }
 
-      // Post-commit abort on READ (changed === null, committed === false) -> CANCELLED;
+      // Vault commit receives a live guard function that throws CONFLICT if session profileId drifts at commit boundary!
+      const prevGuardSess = vf.getSession();
+      let sawGuardFn = false;
+      vf.hooks.onCommit = async (_sid, exp, _ops, _sig, guard) => {
+        sawGuardFn = typeof guard === 'function';
+        vf.setSession({ ...prevGuardSess, profileId: 'b'.repeat(32) });
+        guard?.();
+        return { ok: true, value: { revision: exp + 1 } };
+      };
+      try {
+        assert.equal((await vj.write(binding, 0, mkRec('guard-probe', { createdAt: 95 }))).error.code, 'CONFLICT', `${tag}: commit guard rejects session drift -> CONFLICT`);
+        assert.equal(sawGuardFn && !vf.records.has(rid1), true, `${tag}: commit received live guard function and wrote nothing on guard refusal`);
+      } finally {
+        vf.hooks.onCommit = null;
+        vf.setSession(prevGuardSess);
+      }
+
+      // Post-commit abort on READ (commit succeeds first, changed === null -> committed === false) -> CANCELLED;
       // Post-commit abort/lock on WRITE (committed === true) -> UNAVAILABLE (never claim write didn't happen)!
       const postReadAb = new AbortController();
-      vf.hooks.onCommit = async () => { postReadAb.abort(); return undefined; };
-      assert.equal((await vj.read(binding, postReadAb.signal)).error.code, 'CANCELLED', `${tag}: post-commit abort on read -> CANCELLED`);
+      vf.hooks.onCommit = async (_sid, exp, _ops, _sig, guard) => {
+        if (guard) guard();
+        postReadAb.abort();
+        return { ok: true, value: { revision: exp } };
+      };
+      assert.equal((await vj.read(binding, postReadAb.signal)).error.code, 'CANCELLED', `${tag}: post-commit abort on read (after commit returns) -> CANCELLED`);
       vf.hooks.onCommit = null;
+
+      // Post-commit vault lock (#current() fails after commit returns): read -> LOCKED, write -> UNAVAILABLE!
+      const vfLock = makeVaultPort();
+      const vjLock = new SolanaVaultJournal(vfLock.vault, vfLock.session);
+      try {
+        const lockSess = vfLock.getSession();
+        vfLock.hooks.onCommit = async (_sid, exp, _ops, _sig, guard) => {
+          if (guard) guard();
+          vfLock.setSession(null);
+          return { ok: true, value: { revision: exp } };
+        };
+        assert.equal((await vjLock.read(binding)).error.code, 'LOCKED', `${tag}: post-commit lock on read -> LOCKED`);
+        vfLock.setSession(lockSess);
+        vfLock.hooks.onCommit = async (_sid, exp, ops, _sig, guard) => {
+          if (guard) guard();
+          for (const op of ops) if (op.op === 'put') vfLock.records.set(op.record.id, structuredClone(op.record));
+          vfLock.setSession(null);
+          return { ok: true, value: { revision: exp + 1 } };
+        };
+        assert.equal((await vjLock.write(binding, 0, mkRec('lock-after-write', { createdAt: 96 }))).error.code, 'UNAVAILABLE', `${tag}: post-commit lock on write -> UNAVAILABLE`);
+      } finally {
+        vjLock.dispose();
+      }
 
       const rec1 = mkRec('r1', { createdAt: 100 });
       const postWriteAb = new AbortController();
@@ -1505,6 +1760,9 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       const afterW1 = await vj.read(binding);
       assert.equal(afterW1.ok && afterW1.value.revision === 1 && afterW1.value.records.length === 1, true, `${tag}: post-commit write actually committed durably`);
 
+      // v1 upsert MUST enforce admitIntent: second open intent while rec1 is prepared -> CONFLICT!
+      assert.equal((await vj.write(binding, 1, mkRec('concurrent-open', { createdAt: 105 }))).error.code, 'CONFLICT', `${tag}: v1 upsert refuses concurrent open intent -> CONFLICT`);
+
       // 4. decode() corruption & version refusal matrix!
       const savedGoodRec = structuredClone(vf.records.get(rid1));
       const recA = mkRec('aa', { createdAt: 100 });
@@ -1513,6 +1771,9 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       const unsortedBA = [sortedAB[1], sortedAB[0]];
       const termA = transitionIntent(sortedAB[0], 'cancelled', 101);
       const termB = transitionIntent(sortedAB[1], 'cancelled', 111);
+      const over32 = Array.from({ length: MAX_INTENTS_PER_TRADE + 1 }, (_, i) =>
+        transitionIntent(mkRec(`over-${String(i).padStart(2, '0')}`, { createdAt: 100 + i }), 'cancelled', 101 + i),
+      ).sort((a, b) => (a.intentId < b.intentId ? -1 : 1));
 
       for (const [label, expectedErr, setup] of [
         ['outer-extra-key', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 1, records: [termA] }, { extra: 1 })],
@@ -1523,8 +1784,11 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
         ['bad-json', 'INTEGRITY_FAILURE', () => vf.records.set(rid1, { id: rid1, kind: 'journal', schemaVersion: 1, payload: encodeBase64url(ENC.encode('{broken')) })],
         ['v1-bad-format', 'UNSUPPORTED_VERSION', () => putRawVaultRecord(vf, binding, { format: 'p2p-offramp/solana/vault-journal/v99', binding, revision: 1, records: [termA] })],
         ['v1-wrong-binding', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding: { ...binding, tradeId: 'f'.repeat(64) }, revision: 1, records: [termA] })],
+        ['v1-float-rev', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 1.5, records: [termA] })],
         ['v1-empty-records', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 1, records: [] })],
+        ['v1-over-32', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 33, records: over32 })],
         ['v1-rev-lt-len', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 1, records: [termA, termB] })],
+        ['v1-dup-intent', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 2, records: [termA, termA] })],
         ['v1-unsorted', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 2, records: unsortedBA.map(r => transitionIntent(r, 'cancelled', 120)) })],
         ['v1-two-open', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 2, records: sortedAB })],
         ['v1-foreign-rec-binding', 'INTEGRITY_FAILURE', () => putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: 1, records: [{ ...termA, binding: { ...binding, tradeId: 'e'.repeat(64) } }] })],
@@ -1541,6 +1805,7 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       const rBeforePre = vf.calls.read;
       assert.equal((await vj.write({ ...binding, chain: 'evm' }, 1, rec1)).error.code, 'INVALID_INPUT', `${tag}: write invalid binding -> INVALID_INPUT`);
       assert.equal((await vj.write(binding, -1, rec1)).error.code, 'INVALID_INPUT', `${tag}: write negative rev -> INVALID_INPUT`);
+      assert.equal((await vj.write(binding, 1.5, rec1)).error.code, 'INVALID_INPUT', `${tag}: write float rev -> INVALID_INPUT`);
       assert.equal((await vj.write(binding, 1, { ...rec1, binding: { ...binding, tradeId: 'e'.repeat(64) } })).error.code, 'CONFLICT', `${tag}: write mismatched record binding -> CONFLICT`);
       assert.equal(vf.calls.read, rBeforePre, `${tag}: write pre-await checks made 0 vault reads`);
 
@@ -1567,14 +1832,16 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       const fin1 = transitionIntent(sent1, 'finalized', 104, { outcome: { slot: String(SLOT + 1), err: null } });
       assert.equal((await vj.write(binding, 4, fin1)).value, 5, `${tag}: v1 write sent -> finalized (rev 5)`);
 
-      // New intent guards: non-prepared, foreign originProfileId, updatedAt !== createdAt -> CONFLICT!
+      // New intent guards: non-prepared (with updatedAt === createdAt === 200!), foreign originProfileId, updatedAt !== createdAt -> CONFLICT!
       const rec2 = mkRec('r2', { createdAt: 200 });
-      assert.equal((await vj.write(binding, 5, transitionIntent(rec2, 'cancelled', 201))).error.code, 'CONFLICT', `${tag}: new v1 intent non-prepared -> CONFLICT`);
+      assert.equal((await vj.write(binding, 5, transitionIntent(rec2, 'cancelled', 200))).error.code, 'CONFLICT', `${tag}: new v1 intent non-prepared (updatedAt===createdAt) -> CONFLICT`);
       assert.equal((await vj.write(binding, 5, mkRec('r2-for', { createdAt: 200, profileId: 'b'.repeat(32) }))).error.code, 'CONFLICT', `${tag}: new v1 intent foreign originProfileId -> CONFLICT`);
       assert.equal((await vj.write(binding, 5, mkRec('r2-upd', { createdAt: 200, updatedAt: 205 }))).error.code, 'CONFLICT', `${tag}: new v1 intent updatedAt !== createdAt -> CONFLICT`);
 
-      // Revision capacity boundaries in v1 upsert: > MAX_RESERVATION_REVISION for new intent & MAX_SAFE_INTEGER for update -> LIMIT_EXCEEDED!
+      // Revision capacity boundaries in v1 upsert: exact MAX_RESERVATION_REVISION succeeds, > MAX_RESERVATION_REVISION & MAX_SAFE_INTEGER -> LIMIT_EXCEEDED!
       const savedRev5 = structuredClone(vf.records.get(rid1));
+      putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: MAX_RESERVATION_REVISION, records: [fin1] });
+      assert.equal((await vj.write(binding, MAX_RESERVATION_REVISION, rec2)).value, MAX_RESERVATION_REVISION + 1, `${tag}: new v1 intent at exact MAX_RESERVATION_REVISION succeeds`);
       putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: MAX_RESERVATION_REVISION + 1, records: [fin1] });
       assert.equal((await vj.write(binding, MAX_RESERVATION_REVISION + 1, rec2)).error.code, 'LIMIT_EXCEEDED', `${tag}: new v1 intent rev > MAX_RESERVATION_REVISION -> LIMIT_EXCEEDED`);
       putRawVaultRecord(vf, binding, { format: SOLANA_VAULT_JOURNAL_FORMAT, binding, revision: Number.MAX_SAFE_INTEGER, records: [rec1] });
@@ -1588,6 +1855,26 @@ test('PBT: SolanaVaultJournal recordId, lease/session guards, decode/encode inte
       vj.dispose();
     }
     assert.equal(vf.isLeaseDisposed(), true, `${tag}: dispose() disposes underlying vault lease`);
+
+    // dispose() sets internal #closed even if underlying lease.dispose() is a no-op!
+    const vfSticky = makeVaultPort({
+      onCapture: (input) => ({
+        ok: true,
+        value: {
+          current: () => ({ ...input }),
+          dispose: () => {},
+        },
+      }),
+    });
+    const vjSticky = new SolanaVaultJournal(vfSticky.vault, vfSticky.session);
+    try {
+      assert.equal(vjSticky.profileId(), 'a'.repeat(32), `${tag}: sticky lease active before dispose`);
+      vjSticky.dispose();
+      await expectSolanaFailure(() => vjSticky.profileId(), 'LOCKED', `${tag}: dispose() sets #closed independently of lease.dispose()`);
+      assert.equal((await vjSticky.read(binding)).error.code, 'LOCKED', `${tag}: post-dispose read -> LOCKED even with sticky lease`);
+    } finally {
+      vjSticky.dispose();
+    }
   } finally {
     reader.dispose();
   }
@@ -1686,26 +1973,31 @@ test('PBT: SolanaVaultJournal v1->v2 migrate, v2 reserve (predecessor/retirement
       assert.equal(vf.calls.read, rBeforeRes, `${tag}: reserve pre-await guards made 0 vault reads`);
 
       assert.equal((await vj.reserve(binding, 99, rPre, null, null)).error.code, 'CONFLICT', `${tag}: reserve rev mismatch -> CONFLICT`);
-      assert.equal((await vj.reserve(binding, 7, transitionIntent(rPre, 'cancelled', 201), null, null)).error.code, 'CONFLICT', `${tag}: reserve non-prepared -> CONFLICT`);
+      assert.equal((await vj.reserve(binding, 7, transitionIntent(rPre, 'cancelled', 200), null, null)).error.code, 'CONFLICT', `${tag}: reserve non-prepared (updatedAt===createdAt) -> CONFLICT`);
       assert.equal((await vj.reserve(binding, 7, mkRec('v2-for', { createdAt: 200, profileId: 'b'.repeat(32) }), null, null)).error.code, 'CONFLICT', `${tag}: reserve foreign profile -> CONFLICT`);
       assert.equal((await vj.reserve(binding, 7, mkRec('v2-upd', { createdAt: 200, updatedAt: 205 }), null, null)).error.code, 'CONFLICT', `${tag}: reserve updatedAt !== createdAt -> CONFLICT`);
       // Retire supplied when entries.length < MAX_INTENTS_PER_TRADE -> CONFLICT!
       assert.equal((await vj.reserve(binding, 7, rPre, null, { originProfileId: 'a'.repeat(32), intentId: rRepCanc.intentId, generation: repEntry.generation })).error.code, 'CONFLICT', `${tag}: premature retire below capacity 32 -> CONFLICT`);
 
-      // Predecessor mismatch checks!
+      // Predecessor mismatch & admitIntentWithoutCapacity checks!
       const drop2Res = await vj.reserve(binding, 7, mkRec('drop2', { createdAt: 210 }), null, null);
       assert.equal(drop2Res.ok && Object.isFrozen(drop2Res.value) && drop2Res.value.revision === 8 && drop2Res.value.identity.generation === 8, true, `${tag}: v2 reserve drop2 -> rev 8`);
       assert.equal((await vj.update(binding, 8, drop2Res.value.identity, transitionIntent(drop2Res.value.record, 'dropped', 211))).value, 9, `${tag}: v2 update drop2 -> dropped (rev 9)`);
+      // Bypassing unreplaced dropped intent (replacementOf=null, replaces=null) -> CONFLICT via admitIntentWithoutCapacity!
+      assert.equal((await vj.reserve(binding, 9, mkRec('bypass-drop', { createdAt: 220 }), null, null)).error.code, 'CONFLICT', `${tag}: reserve bypassing unreplaced dropped intent -> CONFLICT`);
       const rep2Rec = mkRec('rep2', { createdAt: 220, replacementOf: drop2Res.value.record.intentId });
       // replacementOf set with replaces=null -> CONFLICT; replacementOf=null with non-null replaces -> CONFLICT!
       assert.equal((await vj.reserve(binding, 9, rep2Rec, null, null)).error.code, 'CONFLICT', `${tag}: replacementOf set with null replaces -> CONFLICT`);
       assert.equal((await vj.reserve(binding, 9, mkRec('no-rep', { createdAt: 220 }), { originProfileId: 'a'.repeat(32), intentId: rRepCanc.intentId, generation: repEntry.generation }, null)).error.code, 'CONFLICT', `${tag}: null replacementOf with non-null replaces -> CONFLICT`);
-      // replaces pointing to wrong generation -> CONFLICT!
+      // replaces pointing to wrong generation -> CONFLICT; replaces pointing to wrong existing dropped entry (rDrop instead of drop2) -> CONFLICT!
       assert.equal((await vj.reserve(binding, 9, rep2Rec, { originProfileId: 'a'.repeat(32), intentId: drop2Res.value.record.intentId, generation: 1 }, null)).error.code, 'CONFLICT', `${tag}: replaces wrong generation -> CONFLICT`);
+      assert.equal((await vj.reserve(binding, 9, rep2Rec, { originProfileId: 'a'.repeat(32), intentId: rDrop.intentId, generation: dropEntry.generation }, null)).error.code, 'CONFLICT', `${tag}: replaces pointing to different dropped entry -> CONFLICT`);
       // Valid replaces ref -> succeeds!
       const rep2Ref = { originProfileId: 'a'.repeat(32), intentId: drop2Res.value.record.intentId, generation: drop2Res.value.identity.generation };
       const rep2Res = await vj.reserve(binding, 9, rep2Rec, rep2Ref, null);
       assert.equal(rep2Res.ok && rep2Res.value.revision === 10, true, `${tag}: v2 reserve with valid dropped predecessor ref succeeds`);
+      // Second concurrent open intent while rep2 is prepared -> CONFLICT via admitIntentWithoutCapacity!
+      assert.equal((await vj.reserve(binding, 10, mkRec('concurrent-open-v2', { createdAt: 225 }), null, null)).error.code, 'CONFLICT', `${tag}: v2 reserve refuses concurrent open intent -> CONFLICT`);
 
       // 4. v2 update matrix: pre-await guards, rev mismatch, missing entry, foreign-profile signed/sendMarked/cancelled refused CONFLICT while foreign reconcile dropped SUCCEEDS!
       const rBeforeUpd = vf.calls.read;
@@ -1713,6 +2005,7 @@ test('PBT: SolanaVaultJournal v1->v2 migrate, v2 reserve (predecessor/retirement
       assert.equal((await vj.update(binding, 10, { ...rep2Res.value.identity, intentId: intentIdFor('other-id') }, rep2Res.value.record)).error.code, 'CONFLICT', `${tag}: update identity intentId mismatch -> CONFLICT`);
       assert.equal((await vj.update(binding, 10, { ...rep2Res.value.identity, originProfileId: 'b'.repeat(32) }, rep2Res.value.record)).error.code, 'CONFLICT', `${tag}: update identity profile mismatch -> CONFLICT`);
       assert.equal((await vj.update(binding, 10, { ...rep2Res.value.identity, binding: { ...binding, tradeId: 'b'.repeat(64) } }, rep2Res.value.record)).error.code, 'CONFLICT', `${tag}: update identity binding mismatch -> CONFLICT`);
+      assert.equal((await vj.update(binding, 10, rep2Res.value.identity, { ...rep2Res.value.record, binding: { ...binding, tradeId: 'd'.repeat(64) } })).error.code, 'CONFLICT', `${tag}: update record binding mismatch -> CONFLICT`);
       assert.equal(vf.calls.read, rBeforeUpd, `${tag}: update pre-await guards made 0 vault reads`);
 
       assert.equal((await vj.update(binding, 99, rep2Res.value.identity, transitionIntent(rep2Res.value.record, 'cancelled', 221))).error.code, 'CONFLICT', `${tag}: update rev mismatch -> CONFLICT`);
@@ -1752,8 +2045,10 @@ test('PBT: SolanaVaultJournal v1->v2 migrate, v2 reserve (predecessor/retirement
       assert.equal(fullSnap.entries.length, MAX_INTENTS_PER_TRADE, `${tag}: v2 journal at exact capacity 32`);
 
       const rec33 = mkRec('cap-33', { createdAt: 9_000 });
-      // Null retire at capacity 32 -> LIMIT_EXCEEDED!
+      // Null retire at capacity 32 -> LIMIT_EXCEEDED (checked BEFORE admitIntentWithoutCapacity even for duplicate intentId)!
       assert.equal((await vj.reserve(binding, rev, rec33, null, null)).error.code, 'LIMIT_EXCEEDED', `${tag}: reserve at capacity 32 with null retire -> LIMIT_EXCEEDED`);
+      const dupAtCap = makeIntentRecord(trade, plan, { intentId: rDrop.intentId, blockhash: bh, createdAt: 9_000 });
+      assert.equal((await vj.reserve(binding, rev, dupAtCap, null, null)).error.code, 'LIMIT_EXCEEDED', `${tag}: capacity-32 null-retire check precedes admitIntentWithoutCapacity (LIMIT_EXCEEDED not CONFLICT)`);
       // Ineligible retire (rDrop is a dropped predecessor!) -> CONFLICT!
       assert.equal((await vj.reserve(binding, rev, rec33, null, { originProfileId: 'a'.repeat(32), intentId: rDrop.intentId, generation: dropEntry.generation })).error.code, 'CONFLICT', `${tag}: reserve with ineligible retire target -> CONFLICT`);
       // Missing retire target -> CONFLICT!
@@ -1764,9 +2059,17 @@ test('PBT: SolanaVaultJournal v1->v2 migrate, v2 reserve (predecessor/retirement
       const after33 = (await vj.read(binding)).value;
       assert.equal(after33.entries.length === MAX_INTENTS_PER_TRADE && !after33.entries.some(e => e.intent.intentId === oldestEligibleRef.intentId), true, `${tag}: retired entry removed & capacity stays 32`);
 
-      // v2 revision capacity checks: reserve > MAX_RESERVATION_REVISION & update at MAX_SAFE_INTEGER -> LIMIT_EXCEEDED!
+      // v2 revision capacity checks: exact MAX_RESERVATION_REVISION succeeds, > MAX_RESERVATION_REVISION & update at MAX_SAFE_INTEGER -> LIMIT_EXCEEDED!
       const entry33 = after33.entries.find(e => e.intent.intentId === rec33.intentId);
       const cancEntry = after33.entries.find(e => e.intent.state === 'cancelled');
+      putRawVaultRecord(vf, binding, {
+        format: SOLANA_VAULT_JOURNAL_FORMAT_V2,
+        binding,
+        revision: MAX_RESERVATION_REVISION,
+        entries: [{ generation: cancEntry.generation, intent: cancEntry.intent, replaces: null }],
+      }, { schemaVersion: 2 });
+      const atMaxV2 = await vj.reserve(binding, MAX_RESERVATION_REVISION, mkRec('at-max-v2', { createdAt: 9_400 }), null, null);
+      assert.equal(atMaxV2.ok && atMaxV2.value.revision === MAX_RESERVATION_REVISION + 1, true, `${tag}: v2 reserve at exact MAX_RESERVATION_REVISION succeeds`);
       putRawVaultRecord(vf, binding, {
         format: SOLANA_VAULT_JOURNAL_FORMAT_V2,
         binding,
@@ -1824,22 +2127,25 @@ test('PBT: seeded 8-scenario end-to-end integration across SolanaChainReader, pl
     const cluster = makeCluster(terms, { absent: true });
     const wallet = makeWallet([seller, buyer]);
     const vf = makeVaultPort({ profileId });
-    const vj = new SolanaVaultJournal(vf.vault, vf.session);
-    const reader = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
-    let clockNow = 1_000;
-    const client = createSolanaEscrowClient({
-      rpc: cluster.rpc,
-      sendRpc: cluster.sendRpc,
-      wallet,
-      journal: vj,
-      registry,
-      clock: { now: () => clockNow++ },
-      margins: MARGINS,
-      walletChain: CHAIN,
-      random: n => randBytes(rng, n),
-      timeoutMs: 2_000,
-    });
+    let vj = null;
+    let reader = null;
+    let client = null;
     try {
+      vj = new SolanaVaultJournal(vf.vault, vf.session);
+      reader = new SolanaChainReader({ rpc: cluster.rpc, registry, timeoutMs: 2_000, now: () => 5_000 });
+      let clockNow = 1_000;
+      client = createSolanaEscrowClient({
+        rpc: cluster.rpc,
+        sendRpc: cluster.sendRpc,
+        wallet,
+        journal: vj,
+        registry,
+        clock: { now: () => clockNow++ },
+        margins: MARGINS,
+        walletChain: CHAIN,
+        random: n => randBytes(rng, n),
+        timeoutMs: 2_000,
+      });
       const trade = client.bind(bindingOf(terms), terms).value;
       const sellerSess = (await client.connect(trade, 'seller')).value;
       const buyerSess = (await client.connect(trade, 'buyer')).value;
@@ -1903,9 +2209,9 @@ test('PBT: seeded 8-scenario end-to-end integration across SolanaChainReader, pl
       assert.equal(cluster.sendCalls.length, 3, `${rTag}: exact 3 single broadcasts (D9)`);
       executed.add(`${kind}/${migrate ? 'v2' : 'v1'}/${path}`);
     } finally {
-      client.dispose();
-      reader.dispose();
-      vj.dispose();
+      client?.dispose();
+      reader?.dispose();
+      vj?.dispose();
     }
   }
 
