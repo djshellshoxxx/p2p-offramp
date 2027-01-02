@@ -653,6 +653,27 @@ test('PBT: createIntentJournal reservation-only guards, D9 markSending, recordBr
         value: { binding: iNull.binding, account, action: 'fund', state: 'finalized', hash: txHash1, nonce: null, replacementHash: null, anchor: { height: '10', hash: anchorHash }, canonical: true, finalized: true },
       };
       assert.equal((await j.reconcileNative(iNull.intentId)).error.code, 'INTEGRITY_FAILURE', `${tag}: finalized native obs missing nonce -> INTEGRITY_FAILURE`);
+      // IJ-N03 & IJ-N04: reconcileNative on hashless/nonceless intent populates BOTH submission.hash AND submission.nonce!
+      nativeObs = {
+        ok: true,
+        value: { binding: iNull.binding, account, action: 'fund', state: 'pending', hash: txHash2, nonce: '5', replacementHash: null, anchor: { height: '10', hash: anchorHash }, canonical: true, finalized: false },
+      };
+      const learnedNull = await j.reconcileNative(iNull.intentId);
+      assert.equal(learnedNull.ok && learnedNull.value.state === 'pending' && learnedNull.value.submission.hash === txHash2 && learnedNull.value.submission.nonce === '5', true, `${tag}: reconcileNative populates missing hash & nonce on hashless/nonceless intent`);
+      rev++;
+
+      // IJ-N02: broadcast-unknown record already carrying a non-null hash refuses recordBroadcast with CONFLICT!
+      const iBuHashed = mkIntent(sess.profileId, {
+        binding: { ...otherBinding, tradeId: randHex(rng, 32) },
+        state: 'broadcast-unknown',
+        sendMarkedAt: 500,
+        submission: { chain: 'evm', hash: txHash1, nonce: '77' },
+      });
+      const putBuHashed = await vault.commit(sess.sessionId, rev++, [
+        { op: 'put', record: { id: randHex(rng, 16), kind: 'journal', schemaVersion: 1, payload: encodeIntentPayload(iBuHashed) } },
+      ]);
+      assert.equal(putBuHashed.ok, true, `${tag}: seed broadcast-unknown record already carrying hash`);
+      assert.equal((await j.recordBroadcast(iBuHashed.intentId, txHash2)).error.code, 'CONFLICT', `${tag}: recordBroadcast refuses broadcast-unknown with existing hash -> CONFLICT`);
 
       // recordBroadcast: happy path, idempotent repeat, conflicting hash!
       nowMs = 650;
@@ -681,6 +702,8 @@ test('PBT: createIntentJournal reservation-only guards, D9 markSending, recordBr
         ['bad-state', { ok: true, value: { ...baseNative, state: 'prepared' } }],
         ['wrong-hash', { ok: true, value: { ...baseNative, hash: txHash2 } }],
         ['wrong-nonce', { ok: true, value: { ...baseNative, nonce: '1' } }],
+        ['bad-anchor-height', { ok: true, value: { ...baseNative, anchor: { height: 'bad', hash: anchorHash } } }],
+        ['bad-anchor-hash', { ok: true, value: { ...baseNative, anchor: { height: '10', hash: '0x123' } } }],
         ['replaced-no-replHash', { ok: true, value: { ...baseNative, state: 'replaced', replacementHash: null } }],
         ['replaced-same-replHash', { ok: true, value: { ...baseNative, state: 'replaced', replacementHash: txHash1 } }],
         ['non-replaced-with-replHash', { ok: true, value: { ...baseNative, state: 'confirmed', replacementHash: txHash2 } }],
@@ -1005,8 +1028,19 @@ test('PBT: createLifecycleJournal 9x9 observe() transition matrix, authorizeTerm
       j.revokeTerminalVerification(i1.intentId);
       assert.equal(j.isTerminalVerified(i1.intentId), false, `${tag}: revokeTerminalVerification clears verified status`);
       assert.equal((await j.reserve(mkIntent(sess.profileId, '0'), j.currentRevision())).error.code, 'CONFLICT', `${tag}: unverified failed record blocks fresh reserve`);
+      // IJ-N05: authorizeTerminal refuses mismatched terminal state even when record is terminal & hash matches!
+      assert.equal((await j.authorizeTerminal(i1.intentId, { state: 'finalized', hash: null })).error.code, 'CONFLICT', `${tag}: authorizeTerminal refuses mismatched terminal state on failed -> CONFLICT`);
       assert.equal((await j.authorizeTerminal(i1.intentId, { state: 'failed', hash: null })).ok, true, `${tag}: authorizeTerminal re-verifies failed`);
       assert.equal(j.isTerminalVerified(i1.intentId), true, `${tag}: authorizeTerminal sets isTerminalVerified`);
+
+      // IJ-N06: observe() on non-EVM (Solana) intent refuses UNSUPPORTED_PROVIDER!
+      const solIntent = mkIntent(sess.profileId, '0', {
+        binding: { chain: 'solana', networkId: 'solana-localnet', deploymentId: 'sol-escrow-v1', tradeId: randHex(rng, 32) },
+        account: '11111111111111111111111111111111',
+        submission: { chain: 'solana', signature: null, blockhash: '11111111111111111111111111111111', lastValidBlockHeight: '100' },
+      });
+      assert.equal((await j.reserve(solIntent, j.currentRevision())).ok, true, `${tag}: reserve Solana intent in LifecycleJournal succeeds`);
+      assert.equal((await j.observe(solIntent.intentId, { state: 'failed', hash: null })).error.code, 'UNSUPPORTED_PROVIDER', `${tag}: observe refuses non-EVM Solana intent -> UNSUPPORTED_PROVIDER`);
 
       // Verified RELEASED_STATE refuses replacementOf naming it (IJ-33)!
       assert.equal((await j.reserve(mkIntent(sess.profileId, '0', { replacementOf: i1.intentId }), j.currentRevision())).error.code, 'CONFLICT', `${tag}: replacementOf naming failed (non-successor) -> CONFLICT`);
@@ -1038,6 +1072,7 @@ test('PBT: createLifecycleJournal 9x9 observe() transition matrix, authorizeTerm
       // Unverified expired blocks successor!
       const i3Same = mkIntent(sess.profileId, '0', { replacementOf: i2.intentId });
       assert.equal((await j.reserve(i3Same, j.currentRevision())).error.code, 'CONFLICT', `${tag}: unverified expired blocks successor`);
+      assert.equal((await j.authorizeTerminal(i2.intentId, { state: 'finalized', hash: hashA })).error.code, 'CONFLICT', `${tag}: authorizeTerminal refuses mismatched terminal state on expired -> CONFLICT`);
       assert.equal((await j.authorizeTerminal(i2.intentId, { state: 'expired', hash: hashB })).error.code, 'CONFLICT', `${tag}: authorizeTerminal refuses wrong hash`);
       assert.equal((await j.authorizeTerminal(i2.intentId, { state: 'expired', hash: hashA })).ok, true, `${tag}: authorizeTerminal verifies expired`);
 
@@ -1084,7 +1119,7 @@ test('PBT: createLifecycleJournal 9x9 observe() transition matrix, authorizeTerm
       assert.equal(j.isTerminalVerified(succ1.intentId), false, `${tag}: observe clears verified terminal on finalized -> reorged`);
 
       const listed = await j.list();
-      assert.equal(listed.ok && listed.value.length === 8, true, `${tag}: list() returns all 8 journal records`);
+      assert.equal(listed.ok && listed.value.length === 9, true, `${tag}: list() returns all 9 journal records`);
 
       // vault.lock (without j.dispose()) immediately revokes isTerminalVerified (IJ-103)!
       assert.equal(j.isTerminalVerified(i1.intentId), true, `${tag}: i1 verified before vault.lock`);
@@ -1314,6 +1349,15 @@ test('PBT: evmFinalityPolicy, walletChanged cancellation, prepare guards & submi
 
       env2.chain.overrides.head = () => ({ ok: true, value: null });
       assert.equal((await env2.life.prepare(env2.fundInput())).error.code, 'UNAVAILABLE', `${tag}: null latest head -> UNAVAILABLE`);
+      // TX-N01: unshadowed readBlock validation at headHeight(1) > anchorHeight(0) (avoids L396 hash comparison shadowing)!
+      for (const [label, badHead] of [
+        ['bad-hash-short', { number: '1', hash: '0xbad' }],
+        ['bad-hash-upper', { number: '1', hash: `0x${'A'.repeat(64)}` }],
+        ['bad-number', { number: 'abc', hash: sha256Hex('bad-num') }],
+      ]) {
+        env2.chain.overrides.head = tagArg => tagArg === 'latest' ? { ok: true, value: badHead } : undefined;
+        assert.equal((await env2.life.prepare(env2.fundInput())).error.code, 'INTEGRITY_FAILURE', `${tag} readBlock:${label} -> INTEGRITY_FAILURE`);
+      }
       env2.chain.overrides.head = tagArg => tagArg === 'latest' ? { ok: true, value: { number: '0', hash: sha256Hex('fork-head') } } : undefined;
       assert.equal((await env2.life.prepare(env2.fundInput())).error.code, 'INTEGRITY_FAILURE', `${tag}: head hash mismatch with observation anchor -> INTEGRITY_FAILURE`);
       // headHeight < anchorHeight -> INTEGRITY_FAILURE (TX-38)!
@@ -1412,12 +1456,15 @@ test('PBT: evmFinalityPolicy, walletChanged cancellation, prepare guards & submi
       assert.equal(nonceCalls, 0, `${tag}: supersedes on pending issues zero transactionCount reads`);
       envSup.chain.overrides = {};
 
-      // Drop & expire sub0 -> TX-41: expired supersedes refuses CONFLICT if latest !== original.nonce!
+      // Drop & expire sub0 -> TX-41: expired supersedes refuses CONFLICT if latest !== original.nonce BEFORE pre-reserve reconcile (0 vault writes, sub0 stays 'expired')!
       envSup.chain.drop(sub0.hash);
       envSup.chain.mine(4);
       assert.equal((await envSup.life.reconcile(sub0.intent.intentId)).value.outcome, 'dropped', `${tag}: sub0 dropped at height 4`);
       envSup.chain.nonces.set(envSup.account, 1);
+      const supWritesBefore = sharedStore.writes;
       assert.equal((await envSup.life.prepare(envSup.fundInput({ supersedes: sub0.intent.intentId }))).error.code, 'CONFLICT', `${tag}: expired supersedes when latest=1 !== 0 -> CONFLICT`);
+      assert.equal(sharedStore.writes, supWritesBefore, `${tag}: TX-41 expired supersedes guard rejects before reconcile (0 vault writes)`);
+      assert.equal((await envSup.journal.list()).value.find(r => r.intentId === sub0.intent.intentId)?.state, 'expired', `${tag}: TX-41 sub0 remains expired without reconcile mutation`);
       envSup.chain.nonces.set(envSup.account, 0);
     } finally {
       envSup.life.dispose();
@@ -1433,9 +1480,12 @@ test('PBT: evmFinalityPolicy, walletChanged cancellation, prepare guards & submi
       envRep.chain.broadcast({ from: envRep.account, to: randAddress(rng), input: '0x00', value: '0', nonce: 0 });
       envRep.chain.mine(1);
       assert.equal((await envRep.life.reconcile(sub0.intent.intentId)).value.outcome, 'replaced', `${tag}: sub0 replaced`);
-      // TX-43: replaced supersedes refuses when latest <= original.nonce!
+      // TX-43: replaced supersedes refuses when latest <= original.nonce BEFORE pre-reserve reconcile (0 vault writes, sub0 stays 'replaced')!
       envRep.chain.overrides.transactionCount = (_a, t) => ({ ok: true, value: t === 'latest' ? '0' : '1' });
+      const repWritesBefore = sharedStore.writes;
       assert.equal((await envRep.life.prepare(envRep.fundInput({ supersedes: sub0.intent.intentId }))).error.code, 'CONFLICT', `${tag}: replaced supersedes with latest=0 <= 0 -> CONFLICT`);
+      assert.equal(sharedStore.writes, repWritesBefore, `${tag}: TX-43 replaced supersedes guard rejects before reconcile (0 vault writes)`);
+      assert.equal((await envRep.journal.list()).value.find(r => r.intentId === sub0.intent.intentId)?.state, 'replaced', `${tag}: TX-43 sub0 remains replaced without reconcile mutation`);
       // TX-44: replaced supersedes refuses when pending < latest!
       envRep.chain.overrides.transactionCount = (_a, t) => ({ ok: true, value: t === 'latest' ? '2' : '1' });
       assert.equal((await envRep.life.prepare(envRep.fundInput({ supersedes: sub0.intent.intentId }))).error.code, 'CONFLICT', `${tag}: replaced supersedes with pending=1 < latest=2 -> CONFLICT`);
@@ -1952,6 +2002,9 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
 
       // Receipt integrity matrix: hash mismatch, bad status (TX-11), bad optional fields (TX-12), mismatched from/to/null to (TX-85, 86)!
       const goodRec = { transactionHash: sub.hash, blockNumber: '1', blockHash: env.chain.blocks[1].hash, status: 'success', transactionIndex: '0', from: env.account, to: escrow };
+      const goodTx = { hash: sub.hash, from: env.account, to: escrow, nonce: '0', input: '0xf00d', value: '1000', blockNumber: '1', blockHash: env.chain.blocks[1].hash, transactionIndex: '0' };
+      const { transactionIndex: _omitTxIdx, ...goodTxNoIdx } = goodTx;
+      const { transactionIndex: _omitRecIdx, ...goodRecNoIdx } = goodRec;
       for (const [label, recOver] of [
         ['hash', { transactionHash: sha256Hex('wrong') }],
         ['bad-status', { status: 'bogus' }],
@@ -1962,13 +2015,16 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
         ['wrong-to', { to: randAddress(rng) }],
         ['null-to', { to: null }],
       ]) {
-        env.chain.overrides = { receipt: () => ({ ok: true, value: { ...goodRec, ...recOver } }) };
+        env.chain.overrides = {
+          receipt: () => ({ ok: true, value: { ...goodRec, ...recOver } }),
+          // TX-12 unshadowed: omit transaction.transactionIndex so L679 cannot shadow readReceipt L190!
+          transaction: () => ({ ok: true, value: goodTxNoIdx }),
+        };
         assert.equal((await env.life.reconcile(sub.intent.intentId)).error.code, 'INTEGRITY_FAILURE', `${tag} receipt:${label} -> INTEGRITY_FAILURE`);
       }
 
-      // Mined tx body integrity matrix: input, blockNumber (2 & null), hash, from, to (wrong & null), nonce, value, blockHash (bad fmt & mismatch), txIndex (TX-13, 88..92, 94..96)!
-      const goodTx = { hash: sub.hash, from: env.account, to: escrow, nonce: '0', input: '0xf00d', value: '1000', blockNumber: '1', blockHash: env.chain.blocks[1].hash, transactionIndex: '0' };
-      for (const [label, txOver] of [
+      // Mined tx body integrity matrix: input, blockNumber (2 & null), hash, from, to (wrong & null), nonce, value, blockHash (bad fmt & mismatch), txIndex (TX-13, TX-N02, 88..92, 94..96)!
+      for (const [label, txOver, omitRecIdx = false] of [
         ['input', { input: '0x00' }],
         ['blockNumber-diff', { blockNumber: '2' }],
         ['blockNumber-null', { blockNumber: null, blockHash: null, transactionIndex: null }],
@@ -1981,8 +2037,13 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
         ['blockHash-mismatch', { blockHash: sha256Hex('wrong-bh') }],
         ['blockHash-malformed', { blockHash: '0x123' }],
         ['txIndex-mismatch', { transactionIndex: '7' }],
+        // TX-N02 mined branch unshadowed: receipt omits transactionIndex so ONLY readTransaction L218 rejects 'abc'!
+        ['txIndex-malformed-mined', { transactionIndex: 'abc' }, true],
       ]) {
-        env.chain.overrides = { transaction: () => ({ ok: true, value: { ...goodTx, ...txOver } }) };
+        env.chain.overrides = {
+          ...(omitRecIdx ? { receipt: () => ({ ok: true, value: goodRecNoIdx }) } : {}),
+          transaction: () => ({ ok: true, value: { ...goodTx, ...txOver } }),
+        };
         assert.equal((await env.life.reconcile(sub.intent.intentId)).error.code, 'INTEGRITY_FAILURE', `${tag} txBody:${label} -> INTEGRITY_FAILURE`);
       }
 
@@ -2001,8 +2062,8 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
     }
 
     // #readAnchors isolated fresh-authority checks: TX-74 (same-height hash conflict), TX-76 (obs height > latest), TX-77 (obs behind latest orphan), TX-78 (finalized orphan), and receipt/escrow contradiction!
-    for (const [label, setupBadAnchor] of [
-      ['remember-same-height-conflict', env => {
+    for (const [label, emptyBlockAfterPrepare, setupBadAnchor] of [
+      ['remember-same-height-conflict', false, env => {
         env.chain.overrides = {
           escrowObservation: (target, r) => ({
             ok: true,
@@ -2010,7 +2071,7 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
           }),
         };
       }],
-      ['obs-height-gt-latest', env => {
+      ['obs-height-gt-latest', false, env => {
         env.chain.overrides = {
           escrowObservation: (target, r) => ({
             ok: true,
@@ -2018,8 +2079,9 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
           }),
         };
       }],
-      ['obs-behind-latest-orphan', env => {
-        env.chain.mine(1); // latest=2
+      // TX-77 unshadowed: prepare at block 0 (authority only saw 0), mine empty block 1, submit -> mined in block 2, latest=3; orphan obs at height 1 passes authority and hits ONLY L546!
+      ['obs-behind-latest-orphan', true, env => {
+        env.chain.mine(1); // latest=3, receipt at block 2
         env.chain.overrides = {
           escrowObservation: (target, r) => ({
             ok: true,
@@ -2027,13 +2089,14 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
           }),
         };
       }],
-      ['finalized-head-orphan', env => {
-        env.chain.mine(1); // latest=2
+      // TX-78 unshadowed: prepare at block 0, mine empty block 1, submit -> mined in block 2, latest=3; orphan finalizedHead at height 1 hits ONLY L550!
+      ['finalized-head-orphan', true, env => {
+        env.chain.mine(1); // latest=3, receipt at block 2
         env.chain.overrides = {
           head: t => t === 'finalized' ? { ok: true, value: { number: '1', hash: sha256Hex('orphan-fin-1') } } : undefined,
         };
       }],
-      ['success-receipt-contradicts-absent-escrow', env => {
+      ['success-receipt-contradicts-absent-escrow', false, env => {
         env.chain.overrides = {
           escrowObservation: (target, r) => ({
             ok: true,
@@ -2045,6 +2108,7 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
       const envA = await setupEnv();
       try {
         const prep = (await envA.life.prepare(envA.fundCall)).value;
+        if (emptyBlockAfterPrepare) envA.chain.mine(1); // empty block 1 (authority only observed block 0)
         const sub = (await envA.life.submit(prep)).value;
         envA.chain.mine(1);
         setupBadAnchor(envA);
@@ -2055,7 +2119,7 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
       }
     }
 
-    // TX-10 (non-canonical preparedRequest JSON) & TX-83 (preparedRequest.nonce !== submission.nonce / from !== account)!
+    // TX-10 (non-canonical preparedRequest JSON) & TX-83 (preparedRequest.nonce !== submission.nonce / from !== account BEFORE any chain reads)!
     const envSeed = await setupEnv();
     try {
       const mkRaw = (over = {}) => ({
@@ -2073,7 +2137,9 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
           { op: 'put', record: { id: randHex(rng, 16), kind: 'journal', schemaVersion: 1, payload: encodeIntentPayload(rec) } },
         ]);
         assert.equal(put.ok, true, `${tag} seed:${label}`);
+        const readsBefore = envSeed.chain.reads;
         assert.equal((await envSeed.life.reconcile(rec.intentId)).error.code, 'INTEGRITY_FAILURE', `${tag} seed:${label} -> INTEGRITY_FAILURE`);
+        assert.equal(envSeed.chain.reads, readsBefore, `${tag} seed:${label} rejects before any chain reads (unshadowed TX-83)`);
       }
     } finally {
       envSeed.life.dispose();
@@ -2209,6 +2275,7 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
       // TX-13 pending blockHash !== null -> INTEGRITY_FAILURE; TX-118 bad inPool fields -> INTEGRITY_FAILURE; TX-119 inPool blockNumber <= latest -> INTEGRITY_FAILURE!
       for (const [label, txOver] of [
         ['pending-with-blockHash', { blockHash: sha256Hex('bad-pending-bh') }],
+        ['pending-with-txIndex', { transactionIndex: '0' }],
         ['pool-wrong-to', { to: randAddress(rng) }],
         ['pool-wrong-input', { input: '0x00' }],
         ['pool-wrong-value', { value: '1' }],
@@ -2312,12 +2379,14 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
   // 10. Consumed-nonce explained/sameCall (TX-14..16, 105, 106), authority-conflict (TX-107), hashless replaced (TX-109),
   //     hashless approve (TX-112), #nonceFinalizedElsewhere -> failed (TX-110, 130) & escrow-effect monotonicity (TX-114)!
   {
-    // TX-105 & TX-14/15/16/106: known-hash missing-receipt fund + visible escrow effect from external fund tx, with non-explaining successor -> MUST stay 'pending'!
-    for (const [label, succCall] of [
-      ['reverted-succ', { to: escrow, data: '0xdead', value: '1000' }],
-      ['diff-data', { to: escrow, data: '0x1234', value: '1000' }],
-      ['diff-value', { to: escrow, data: '0xf00d', value: '999' }],
-      ['diff-to', { to: randAddress(rng), data: '0xf00d', value: '1000' }],
+    // TX-105 & TX-14/15/16/106: known-hash missing-receipt fund + visible escrow effect from external fund tx, with non-explaining successor -> MUST stay 'pending' (contradicting 'expired' -> 'reorged')!
+    for (const [label, succCall, fundBeforeMine] of [
+      // TX-105 unshadowed: EXACT same call (sameCall === true), but mined while escrow is already funded so receipt.status === 'reverted'!
+      ['reverted-succ', { to: escrow, data: '0xf00d', value: '1000' }, true],
+      // TX-14/15/16 unshadowed: mined while escrow is absent so receipt.status === 'success', THEN external fund sets escrow funded!
+      ['diff-data', { to: escrow, data: '0x1234', value: '1000' }, false],
+      ['diff-value', { to: escrow, data: '0xf00d', value: '999' }, false],
+      ['diff-to', { to: randAddress(rng), data: '0xf00d', value: '1000' }, false],
     ]) {
       const envEx = await setupEnv();
       try {
@@ -2327,10 +2396,11 @@ test('PBT: createEvmTxLifecycle reconcile state machine (receipt, finality, reve
         envEx.chain.mine(3);
         assert.equal((await envEx.life.reconcile(sub.intent.intentId)).value.outcome, 'dropped', `${tag} exp:${label}: drop orig`);
         const reb = (await envEx.life.prepare({ ...envEx.fundCall, call: succCall, supersedes: sub.intent.intentId })).value;
-        await envEx.life.submit(reb);
-        // Also have an external fund tx move escrowState to 'funded'!
-        envEx.chain.escrowStates[envEx.chain.escrowStates.length - 1] = 'funded';
+        const rebSub = (await envEx.life.submit(reb)).value;
+        if (fundBeforeMine) envEx.chain.escrowStates[envEx.chain.escrowStates.length - 1] = 'funded';
         envEx.chain.mine(1);
+        assert.equal(envEx.chain.txs.get(rebSub.hash)?.status, fundBeforeMine ? 'reverted' : 'success', `${tag} exp:${label}: successor mines with exact expected status`);
+        if (!fundBeforeMine) envEx.chain.escrowStates[envEx.chain.escrowStates.length - 1] = 'funded';
         // Orig is 'expired', successor did NOT explain the escrow effect -> reconciling orig sees 'pending' (contradicting 'expired' -> 'reorged', NOT 'dropped'!)
         const recOrig = (await envEx.life.reconcile(sub.intent.intentId)).value;
         assert.equal(recOrig.outcome === 'reorged', true, `${tag} exp:${label}: non-explaining successor cannot preserve dropped under visible escrow effect`);
@@ -2549,12 +2619,14 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
   const sharedSession = (await sharedVault.create(PASS)).value;
 
   async function setupApprovalEnv(isolated = false) {
+    if (!isolated) await clearVault(sharedVault, sharedSession);
     const account = randAddress(rng);
     const binding = { chain: 'evm', networkId: 'local-evm', deploymentId: 'escrow-v1', tradeId: randHex(rng, 32) };
     const otherBinding = { ...binding, tradeId: randHex(rng, 32) };
     const approveCall = { binding, action: 'approve', expectedEscrowState: 'absent', call: { to: token, data: '0x095ea7b3', value: '0' } };
     const fundCall = { binding: otherBinding, action: 'fund', expectedEscrowState: 'absent', call: { to: escrow, data: '0xf00d', value: '1000' } };
-    const vault = isolated ? new EncryptedVaultService(new MemoryVaultStore(), crypto, { lifecycle: false }) : sharedVault;
+    const store = isolated ? new MemoryVaultStore() : sharedStore;
+    const vault = isolated ? new EncryptedVaultService(store, crypto, { lifecycle: false }) : sharedVault;
     const session = isolated ? (await vault.create(PASS)).value : sharedSession;
     const chain = new ScriptedEvmChain(escrow, account);
     chain.includeReceiptDetails = true;
@@ -2562,15 +2634,15 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
     const journal = createLifecycleJournal({ vault, session, now: () => 3_000, validateCanonical: () => ({ ok: true, value: undefined }) });
     const life = createEvmTxLifecycle({ journal, reader: chain.reader(), wallet: wallet.request, policy, now: () => 3_000, retry: deterministicRetry });
     await life.walletChanged({ account, chainId: '31337', generation: 1 });
-    return { account, approveCall, fundCall, vault, session, chain, wallet, journal, life };
+    return { account, approveCall, fundCall, store, vault, session, chain, wallet, journal, life };
   }
 
-  // 1. recoverApproval: happy finalized success & reverted + complete refusal/proof/CAS/abort matrix (TX-26, 136, 138..140, 143..144, 147, 150, 152..153, 155..157, 164)!
+  // 1. recoverApproval: happy finalized success & reverted + complete refusal/proof/CAS/abort matrix (TX-26, 136, 138..140, 143..144, 147, 150, 152..153, 155..157, 164, TX-N04..N09)!
   {
     const env = await setupApprovalEnv();
     try {
       const prep = (await env.life.prepare(env.approveCall)).value;
-      // TX-139: recoverApproval on 'prepared' (non-broadcast-unknown) -> INVALID_INPUT!
+      // prepared (sendMarkedAt === null) -> INVALID_INPUT!
       assert.equal((await env.life.recoverApproval(prep.intentId, sha256Hex('any'))).error.code, 'INVALID_INPUT', `${tag}: recoverApproval on prepared -> INVALID_INPUT`);
 
       let broadcastHash = null;
@@ -2608,10 +2680,27 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
       assert.equal((await env.life.recoverApproval(prep.intentId, broadcastHash)).error.code, 'INTEGRITY_FAILURE', `${tag}: receipt block > finalized head -> INTEGRITY_FAILURE`);
       env.chain.finalized = 1;
 
-      // TX-156: non-canonical receipt (staleReceiptHash) -> INTEGRITY_FAILURE!
-      env.chain.staleReceiptHash = sha256Hex('orphan-app');
-      assert.equal((await env.life.recoverApproval(prep.intentId, broadcastHash)).error.code, 'INTEGRITY_FAILURE', `${tag}: orphan receipt blockHash -> INTEGRITY_FAILURE`);
-      env.chain.staleReceiptHash = null;
+      // TX-156 unshadowed: BOTH receipt.blockHash AND transaction.blockHash match orphanHash (so L838 passes and ONLY #otherInclusion L832 canonicalAt rejects)!
+      const orphanAppHash = sha256Hex('orphan-app');
+      const goodAppRec = { transactionHash: broadcastHash, blockNumber: '1', blockHash: env.chain.blocks[1].hash, status: 'success', transactionIndex: '0', from: env.account, to: token };
+      const goodAppTx = { hash: broadcastHash, from: env.account, to: token, nonce: '0', input: '0x095ea7b3', value: '0', blockNumber: '1', blockHash: env.chain.blocks[1].hash, transactionIndex: '0' };
+      env.chain.overrides = {
+        receipt: () => ({ ok: true, value: { ...goodAppRec, blockHash: orphanAppHash } }),
+        transaction: () => ({ ok: true, value: { ...goodAppTx, blockHash: orphanAppHash } }),
+      };
+      assert.equal((await env.life.recoverApproval(prep.intentId, broadcastHash)).error.code, 'INTEGRITY_FAILURE', `${tag}: TX-156 orphan blockHash on both receipt & tx -> INTEGRITY_FAILURE`);
+
+      // TX-N09 unshadowed: #otherInclusion L829-831 rejects mismatched receipt.from / receipt.to / receipt.to=null / receipt.transactionHash while tx stays canonical!
+      for (const [label, recOver] of [
+        ['wrong-from', { from: randAddress(rng) }],
+        ['wrong-to', { to: randAddress(rng) }],
+        ['null-to', { to: null }],
+        ['wrong-txHash', { transactionHash: sha256Hex('wrong-app-rec-hash') }],
+      ]) {
+        env.chain.overrides = { receipt: () => ({ ok: true, value: { ...goodAppRec, ...recOver } }) };
+        assert.equal((await env.life.recoverApproval(prep.intentId, broadcastHash)).error.code, 'INTEGRITY_FAILURE', `${tag} appRec:${label} -> INTEGRITY_FAILURE`);
+      }
+      env.chain.overrides = {};
 
       // TX-157: tx.input mismatch -> INTEGRITY_FAILURE!
       const origTx = env.chain.txs.get(broadcastHash);
@@ -2863,6 +2952,86 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
         envComp.journal.dispose();
       }
 
+      // TX-139, TX-N04, TX-N05, TX-N06: unshadowed recoverApproval eligibility guards (each failing ONLY its single target clause on L570-572, with 0 chain reads)!
+      const envElig = await setupApprovalEnv();
+      try {
+        const bhElig = envElig.chain.broadcast({ from: envElig.account, to: token, input: '0x095ea7b3', value: '0', nonce: 0 });
+        envElig.chain.mine(2);
+        envElig.chain.finalized = 1;
+        const basePrepReq = JSON.stringify({ v: 1, chainId: '31337', from: envElig.account, to: token, data: '0x095ea7b3', value: '0', nonce: '0', preparedAtBlock: '0' });
+        const mkElig = (over = {}) => ({
+          version: 2, sendMarkedAt: 2_000, originProfileId: sharedSession.profileId, intentId: b64url(randBytes(rng, 32)),
+          binding: { ...envElig.approveCall.binding, tradeId: randHex(rng, 32) }, account: envElig.account, action: 'approve', state: 'broadcast-unknown',
+          walletGeneration: 1, expectedEscrowState: 'absent', preparedRequest: basePrepReq,
+          submission: { chain: 'evm', hash: null, nonce: '0' }, replacementOf: null, createdAt: 1_000, updatedAt: 2_000, ...over,
+        });
+        const v1Rec = {
+          version: 1, intentId: b64url(randBytes(rng, 32)),
+          binding: { ...envElig.approveCall.binding, tradeId: randHex(rng, 32) }, account: envElig.account, action: 'approve', state: 'broadcast-unknown',
+          walletGeneration: 1, expectedEscrowState: 'absent', preparedRequest: basePrepReq,
+          submission: { chain: 'evm', hash: null, nonce: '0' }, replacementOf: null, createdAt: 1_000, updatedAt: 2_000,
+        };
+        for (const [label, rec] of [
+          // TX-139: marked (sendMarkedAt !== null) non-broadcast-unknown ('failed' & 'expired')!
+          ['TX-139-marked-failed', mkElig({ state: 'failed' })],
+          ['TX-139-marked-expired', mkElig({ state: 'expired' })],
+          // TX-N04: legacy v1 broadcast-unknown approve (sendMarkedAt is undefined, NOT null)!
+          ['TX-N04-v1-approve', v1Rec],
+          // TX-N05: v2 broadcast-unknown approve with expectedEscrowState='funded'!
+          ['TX-N05-funded-escrow-state', mkElig({ expectedEscrowState: 'funded' })],
+          // TX-N06: v2 broadcast-unknown approve already carrying submission.hash!
+          ['TX-N06-existing-hash', mkElig({ submission: { chain: 'evm', hash: bhElig, nonce: '0' } })],
+        ]) {
+          const putElig = await sharedVault.commit(sharedSession.sessionId, envElig.journal.currentRevision(), [
+            { op: 'put', record: { id: randHex(rng, 16), kind: 'journal', schemaVersion: 1, payload: encodeIntentPayload(rec) } },
+          ]);
+          assert.equal(putElig.ok, true, `${tag} elig:${label}: seed`);
+          const readsBefore = envElig.chain.reads;
+          assert.equal((await envElig.life.recoverApproval(rec.intentId, bhElig)).error.code, 'INVALID_INPUT', `${tag} elig:${label} -> INVALID_INPUT`);
+          assert.equal(envElig.chain.reads, readsBefore, `${tag} elig:${label} issues 0 chain reads`);
+        }
+      } finally {
+        envElig.life.dispose();
+        envElig.journal.dispose();
+      }
+
+      // TX-N07: unshadowed competing-record integrity checks on L585 (!sameSender & competing.nonce !== other.submission.nonce) at a DIFFERENT nonce ('9' !== '0')!
+      for (const [label, buildBadOther] of [
+        ['competing-nonce-mismatch', (acct, bind) => ({
+          version: 2, sendMarkedAt: 2_000, originProfileId: sharedSession.profileId, intentId: b64url(randBytes(rng, 32)),
+          binding: { ...bind, tradeId: randHex(rng, 32) }, account: acct, action: 'fund', state: 'finalized',
+          walletGeneration: 1, expectedEscrowState: 'absent',
+          preparedRequest: JSON.stringify({ v: 1, chainId: '31337', from: acct, to: escrow, data: '0xf00d', value: '1000', nonce: '9', preparedAtBlock: '0' }),
+          submission: { chain: 'evm', hash: null, nonce: '8' }, replacementOf: null, createdAt: 1_000, updatedAt: 2_000,
+        })],
+        ['competing-sender-mismatch', (acct, bind) => ({
+          version: 2, sendMarkedAt: 2_000, originProfileId: sharedSession.profileId, intentId: b64url(randBytes(rng, 32)),
+          binding: { ...bind, tradeId: randHex(rng, 32) }, account: otherAccount, action: 'fund', state: 'finalized',
+          walletGeneration: 1, expectedEscrowState: 'absent',
+          preparedRequest: JSON.stringify({ v: 1, chainId: '31337', from: acct, to: escrow, data: '0xf00d', value: '1000', nonce: '9', preparedAtBlock: '0' }),
+          submission: { chain: 'evm', hash: null, nonce: '9' }, replacementOf: null, createdAt: 1_000, updatedAt: 2_000,
+        })],
+      ]) {
+        const envN7 = await setupApprovalEnv();
+        try {
+          const prep = (await envN7.life.prepare(envN7.approveCall)).value;
+          let bh = null;
+          envN7.wallet.onSend = tx => { bh = envN7.chain.broadcast(tx); throw new Error('dropped'); };
+          await envN7.life.submit(prep);
+          envN7.chain.mine(2);
+          envN7.chain.finalized = 1;
+          const badOther = buildBadOther(envN7.account, envN7.approveCall.binding);
+          const putN7 = await sharedVault.commit(sharedSession.sessionId, envN7.journal.currentRevision(), [
+            { op: 'put', record: { id: randHex(rng, 16), kind: 'journal', schemaVersion: 1, payload: encodeIntentPayload(badOther) } },
+          ]);
+          assert.equal(putN7.ok, true, `${tag} TX-N07:${label}: seed`);
+          assert.equal((await envN7.life.recoverApproval(prep.intentId, bh)).error.code, 'INTEGRITY_FAILURE', `${tag} TX-N07:${label} -> INTEGRITY_FAILURE`);
+        } finally {
+          envN7.life.dispose();
+          envN7.journal.dispose();
+        }
+      }
+
       // TX-147: tx mined at block <= preparedAtBlock -> INTEGRITY_FAILURE!
       const envPre = await setupApprovalEnv();
       try {
@@ -2909,7 +3078,7 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
   }
 
   // 2. Session restart recover() semantics: local prepared approve cancelled immediately, foreign prepared approve retained (TX-162),
-  //    non-live prepared fund obeys dropAfterBlocks lease & non-retryable movingTip after #expirePrepared write (TX-80)!
+  //    non-live prepared fund obeys dropAfterBlocks lease, TX-N08 WRONG_CHAIN check before cancel write, & non-retryable movingTip after #expirePrepared write (TX-80)!
   {
     const env = await setupApprovalEnv(true);
     let life2 = null;
@@ -2958,8 +3127,16 @@ test('PBT: createEvmTxLifecycle recoverApproval native proof, restart recover() 
       const beforeLease = (await life2.reconcile(fundPrep.intentId)).value;
       assert.equal(beforeLease.outcome === 'prepared' && beforeLease.intent.state === 'prepared', true, `${tag}: non-live prepared fund kept within dropAfterBlocks lease`);
 
-      // TX-80: At height 3 === preparedAtBlock(0) + dropAfterBlocks(3), #expirePrepared writes failed; a moving tip afterwards MUST be non-retryable (readOnly: false -> retryable: false)!
+      // TX-N08: At height 3 >= dropAfterBlocks, #expirePrepared checks chainId BEFORE writing prepared -> failed (0 vault writes, state stays 'prepared')!
       env.chain.mine(1);
+      env.chain.chainId = '1';
+      const expireWritesBefore = env.store.writes;
+      assert.equal((await life2.reconcile(fundPrep.intentId)).error.code, 'WRONG_CHAIN', `${tag}: TX-N08 #expirePrepared refuses wrong chainId -> WRONG_CHAIN`);
+      assert.equal(env.store.writes, expireWritesBefore, `${tag}: TX-N08 #expirePrepared wrong chainId performs 0 vault writes`);
+      assert.equal((await journal2.list()).value.find(r => r.intentId === fundPrep.intentId)?.state, 'prepared', `${tag}: TX-N08 fundPrep stays prepared on wrong chainId`);
+      env.chain.chainId = '31337';
+
+      // TX-80: At height 3 === preparedAtBlock(0) + dropAfterBlocks(3), #expirePrepared writes failed; a moving tip afterwards MUST be non-retryable (readOnly: false -> retryable: false)!
       let tipReads = 0;
       env.chain.overrides.head = t => {
         if (t === 'latest') {
