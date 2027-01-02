@@ -634,16 +634,21 @@ test('PBT: TradeAuthority G08 source separation, contradiction matrix, freshness
       a3.dispose();
     }
 
-    // A67: same-turn malformed payload (entering catch) + invalidate -> CANCELLED and never clobbers loading to reorged!
+    // A67: Proxy trap on L108 synchronously invalidates and throws into catch (L129) -> ONLY L130 returns CANCELLED without setting reorged!
     const gCatchRace = deferred();
     const aCatchRace = createTradeAuthority({ binding, generation: 0, walletGeneration: 0, readValidated: () => gCatchRace.promise });
     try {
       const pCatch = aCatchRace.refresh(binding);
-      gCatchRace.resolve({ ok: 'bad' });
-      assert.equal(aCatchRace.invalidate(binding).ok, true, `${tag}: catch-race same-turn invalidate ok`);
+      const hostileProxy = new Proxy({}, {
+        getOwnPropertyDescriptor() {
+          aCatchRace.invalidate(binding);
+          throw new Error('hostile');
+        },
+      });
+      gCatchRace.resolve(hostileProxy);
       const rCatch = await pCatch;
-      assert.equal(rCatch.ok === false && rCatch.error.code === 'CANCELLED', true, `${tag}: same-turn catch+invalidate settles CANCELLED`);
-      assert.equal(aCatchRace.readView(10_000).chainHealth, 'loading', `${tag}: same-turn catch+invalidate never sets reorged`);
+      assert.equal(rCatch.ok === false && rCatch.error.code === 'CANCELLED', true, `${tag}: trap invalidate+throw into catch settles CANCELLED`);
+      assert.equal(aCatchRace.readView(10_000).chainHealth, 'loading', `${tag}: catch-path !isCurrent() never sets reorged`);
     } finally {
       aCatchRace.dispose();
     }
@@ -1436,17 +1441,19 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
     assert.equal((await sTruthyCurrent.execution.submit(sTruthyCurrent.intent, 0)).error.code, 'LOCKED', `${tag}: truthy non-boolean isCurrent() -> LOCKED`);
     sTruthyCurrent.execution.dispose();
 
-    // M5 (E61): synchronous dispose() inside isCurrent() returning true MUST fail LOCKED with 0 port calls!
+    // M5 (E61): synchronous dispose() inside isCurrent() on 3rd hit (L287 right before validateCanonical) returning true MUST fail LOCKED with 0 port calls!
     let selfExec = null;
+    let selfDisposeHits = 0;
     const sSelfDispose = makeExecSetup({
       isCurrent: () => {
-        selfExec.dispose();
+        if (++selfDisposeHits === 3) selfExec.dispose();
         return true;
       },
     });
     selfExec = sSelfDispose.execution;
-    assert.equal((await sSelfDispose.execution.submit(sSelfDispose.intent, 0)).error.code, 'LOCKED', `${tag}: sync dispose inside isCurrent() returning true -> LOCKED`);
-    assert.equal(sSelfDispose.events.length, 0, `${tag}: sync dispose inside isCurrent invokes 0 ports`);
+    assert.equal((await sSelfDispose.execution.submit(sSelfDispose.intent, 0)).error.code, 'LOCKED', `${tag}: sync dispose inside isCurrent() at L287 returning true -> LOCKED`);
+    assert.equal(selfDisposeHits, 3, `${tag}: sync dispose triggered exactly on 3rd isCurrent() call`);
+    assert.equal(sSelfDispose.events.length, 0, `${tag}: sync dispose inside isCurrent at L287 prevents validateCanonical`);
 
     // L4 (E62): disposed execution MUST NOT invoke isCurrent() on subsequent submit()!
     let isCurrentCallsAfterDispose = 0;
