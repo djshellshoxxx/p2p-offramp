@@ -973,11 +973,11 @@ test('PBT: createTermsExchange constructor guards, v1 full lifecycle, review/rec
   try {
     // EX-54: ad.maker !== author on take() -> NOT_SELLER!
     assert.equal((await mockBuyerEx.take('bad-maker', SET.terms.buyer, mockBuyer.secret)).code, 'NOT_SELLER', `${tag}: EX-54 take() ad.maker !== author -> NOT_SELLER`);
-    // EX-56: 2 distinct adverts raced concurrently with maxSessions=1 -> 2nd immediately hits pendingTakes.size >= maxSessions -> LIMIT_EXCEEDED!
+    // EX-56: 2 distinct adverts raced concurrently with maxSessions=1 -> 2nd immediately hits pendingTakes.size >= maxSessions -> LIMIT_EXCEEDED BEFORE build() WRONG_SIGNER!
     const pTake1 = mockBuyerEx.take('ad1', SET.terms.buyer, mockBuyer.secret);
-    const pTake2 = mockBuyerEx.take('ad2', SET.terms.buyer, mockBuyer.secret);
+    const pTake2 = mockBuyerEx.take('ad2', SET.terms.buyer, mockSeller.secret);
     const [mR1, mR2] = await Promise.all([pTake1, pTake2]);
-    assert.equal(mR1.ok === true && mR2.ok === false && mR2.code === 'LIMIT_EXCEEDED', true, `${tag}: EX-56 concurrent takes on distinct ads exceed maxSessions -> LIMIT_EXCEEDED`);
+    assert.equal(mR1.ok === true && mR2.ok === false && mR2.code === 'LIMIT_EXCEEDED', true, `${tag}: EX-56 concurrent takes on distinct ads exceed maxSessions before build() -> LIMIT_EXCEEDED`);
 
     // EX-72: receive(take-request) when ads.revalidate returns reason='expired' -> AD_EXPIRED!
     mockAdResult = { ok: false, reason: 'expired' };
@@ -992,8 +992,8 @@ test('PBT: createTermsExchange constructor guards, v1 full lifecycle, review/rec
     mockSellerEx.close();
   }
 
-  // 3. Registry network id ('local-evm') ad match vs wrong adNetwork refusal, hashTerms fault, reject/cancel & re-take!
-  const wNet = await createWorld(rng, { d1: false, adNetwork: 'local-evm' });
+  // 3. Registry network id ('local-evm') ad match vs wrong adNetwork refusal, hashTerms fault, reject/cancel & re-take (NEW-02 maxSessions=1 slot reuse)!
+  const wNet = await createWorld(rng, { d1: false, adNetwork: 'local-evm', sellerOpts: { maxSessions: 1, maxSessionsPerAd: 1 }, buyerOpts: { maxSessions: 1, maxSessionsPerAd: 1 } });
   try {
     const t = await wNet.buyer.ex.take(wNet.key, SET.terms.buyer, wNet.buyer.secret);
     assert.equal(t.ok, true, `${tag}: take on registry-id adNetwork succeeds`);
@@ -1008,11 +1008,11 @@ test('PBT: createTermsExchange constructor guards, v1 full lifecycle, review/rec
     assert.equal(rej.ok && rej.value.state === 'rejected', true, `${tag}: buyer reject succeeds`);
     const sRej = await wNet.seller.ex.receive(rej.value.recipientWrap, wNet.seller.secret);
     assert.equal(sRej.ok && sRej.value.state === 'rejected', true, `${tag}: seller receives reject`);
-    // After rejected (offered session was NOT untrusted intake!), buyer CAN re-take immediately!
+    // NEW-02: after rejected (offered session was NOT untrusted intake!), re-take at maxSessions=1 reuses & deletes previous session while replay IDs remain live!
     const t2 = await wNet.buyer.ex.take(wNet.key, SET.terms.buyer, wNet.buyer.secret);
-    assert.equal(t2.ok && t2.value.sessionId !== t.value.sessionId, true, `${tag}: buyer re-takes after rejected`);
+    assert.equal(t2.ok && t2.value.sessionId !== t.value.sessionId && wNet.buyer.ex.sessionCount === 1 && wNet.buyer.ex.session(t.value.sessionId) === null, true, `${tag}: NEW-02 buyer re-take at maxSessions=1 replaces previous rejected session`);
     const sT2 = await wNet.seller.ex.receive(t2.value.recipientWrap, wNet.seller.secret);
-    assert.equal(sT2.ok && sT2.value.sessionId === t2.value.sessionId, true, `${tag}: seller accepts re-take after offered+rejected`);
+    assert.equal(sT2.ok && sT2.value.sessionId === t2.value.sessionId && wNet.seller.ex.sessionCount === 1 && wNet.seller.ex.session(t.value.sessionId) === null, true, `${tag}: NEW-02 seller accepts re-take at maxSessions=1 and replaces previous session`);
     // Seller cancels t2 in 'taken'!
     assert.equal((await wNet.seller.ex.cancel(t2.value.sessionId, 'bogus', wNet.seller.secret)).code, 'INVALID_INPUT', `${tag}: bad cancel reason -> INVALID_INPUT`);
     assert.equal((await wNet.seller.ex.cancel('missing', 'withdrawn', wNet.seller.secret)).code, 'UNKNOWN_SESSION', `${tag}: unknown cancel -> UNKNOWN_SESSION`);
@@ -1756,7 +1756,13 @@ test('PBT: D1 peer acceptance lifecycle, DOWNGRADE refusal, peerBad codes, durab
       true,
       `${tag}: D1-06/07/08 unselected seller replayScope has exact peer, priority=false, closesAtSeconds`,
     );
-    assert.equal(w.seller.ex.session(id).acceptance.sellerRecorded === true && w.seller.ex.session(id).acceptance.buyerRecorded === false, true, `${tag}: seller SessionView records sellerRecorded=true`);
+    assert.equal(
+      w.seller.ex.session(id).acceptance.sellerRecorded === true &&
+        w.seller.ex.session(id).acceptance.buyerRecorded === false &&
+        w.seller.ex.session(id).acceptance.recheckRequired === true,
+      true,
+      `${tag}: NEW-01 seller SessionView records sellerRecorded=true, buyerRecorded=false, recheckRequired=true`,
+    );
     assert.equal((await w.seller.ex.acceptanceStatement(id, bytes, String(BASE_NOW + 5000))).code, 'OUT_OF_ORDER', `${tag}: seller statement after offered -> OUT_OF_ORDER`);
 
     // Single-flight BUSY on concurrent acceptanceStatus & seller-only acceptanceStatus ('display', 'accept', 'fund') + D1-81 label!
@@ -2166,6 +2172,51 @@ test('PBT: D1 peer acceptance lifecycle, DOWNGRADE refusal, peerBad codes, durab
     w87.close();
   }
 
+  // NEW-13: acceptanceStatus L995 detects sessions.get(sessionId) !== s immediately after verifyStatement (BEFORE 2nd tombstoned() status call -> OUT_OF_ORDER, not withdrawn)!
+  const wNew13 = await createWorld(rng, { d1: true, adTtl: 100, sellerOpts: { maxSessions: 1, maxSessionsPerAd: 1, messageTtlSeconds: 60 }, buyerOpts: { messageTtlSeconds: 60 } });
+  const order13B = randHex(rng, 32);
+  const ad13B = await createAdEvent(wNew13.seller.crypto, {
+    app: 'p2p-offramp', v: 1, orderId: order13B, revision: 1, networkId: 'eip155:31337', assetId: 'native',
+    amountMin: '1000000000000000000', amountMax: '2000000000000000000', currency: 'USD', railClass: 'bank-transfer',
+    expiresAtSeconds: String(BASE_NOW + 3600), maker: wNew13.seller.pub,
+  }, BASE_NOW);
+  wNew13.seller.book.ingest(ad13B);
+  try {
+    const t13 = await wNew13.buyer.ex.take(wNew13.key, SET.terms.buyer, wNew13.buyer.secret);
+    const id13 = t13.value.sessionId;
+    await wNew13.seller.ex.receive(t13.value.recipientWrap, wNew13.seller.secret);
+    const b13 = makeTermsBytes();
+    const st13 = await wNew13.seller.ex.acceptanceStatement(id13, b13, String(BASE_NOW + 5000));
+    await wNew13.seller.ex.offerWithAcceptance(id13, b13, makeWire(st13.value), wNew13.seller.secret);
+    const vEnt13 = deferred();
+    const vHold13 = deferred();
+    const origV13 = wNew13.seller.ports.verifier.verify;
+    wNew13.seller.ports.verifier.verify = async (req, sig) => {
+      vEnt13.resolve();
+      await vHold13.promise;
+      return origV13(req, sig);
+    };
+    const stInFlight13 = wNew13.seller.ex.acceptanceStatus(id13, 'display');
+    await vEnt13.promise;
+    wNew13.clock.now = BASE_NOW + 120;
+    const env13B = {
+      v: 1, type: 'take-request', ad: adAddress(wNew13.seller.pub, order13B), orderId: order13B, sender: wNew13.third.pub, recipient: wNew13.seller.pub,
+      nonce: randHex(rng, 32), expiresAtSeconds: String(wNew13.clock.now + 60), termsHash: null, body: { buyerAddress: SET.terms.buyer, buyerMessagingKey: wNew13.third.pub },
+    };
+    const w13BWrap = await craftWrap(wNew13.third, wNew13.seller.pub, encodeEnvelope(env13B), envelopeTags(env13B), wNew13.clock.now);
+    assert.equal((await wNew13.seller.ex.receive(w13BWrap, wNew13.seller.secret)).ok, true, `${tag}: NEW-13 new take purges expired id13 during verifyStatement`);
+    assert.equal(wNew13.seller.ex.session(id13), null, `${tag}: NEW-13 id13 evicted from sessions map`);
+    wNew13.seller.ports.tombstones.add(st13.value.termsHash);
+    const statusCallsBefore13 = wNew13.seller.ports.calls.filter(c => c.port === 'status').length;
+    wNew13.seller.ports.verifier.verify = origV13;
+    vHold13.resolve();
+    const res13 = await stInFlight13;
+    assert.equal(res13.ok === false && res13.code === 'OUT_OF_ORDER', true, `${tag}: NEW-13 purged session after verifyStatement returns OUT_OF_ORDER (not withdrawn)`);
+    assert.equal(wNew13.seller.ports.calls.filter(c => c.port === 'status').length, statusCallsBefore13, `${tag}: NEW-13 L995 returns before issuing 2nd replay.status call`);
+  } finally {
+    wNew13.close();
+  }
+
   // Tombstone failure prevents reject state transition & D1-80 restores s.withdrawing=0; tombstoned terms refused BEFORE verifier.verify!
   const wRej = await createWorld(rng, { d1: true });
   try {
@@ -2566,8 +2617,8 @@ test('PBT: createTermsExchange checkpoint() and restoreCheckpoint() recovery, pl
       const cpB39 = seller39Ex.checkpoint(obId39);
       assert.equal(cpB39.ok, true, `${tag}: D1-39 capture 2nd checkpoint on same ad`);
 
-      // Test maxSessions: 1, maxSessionsPerAd: 1 AND maxSessions: 2, maxSessionsPerAd: 1!
-      for (const [mS, mA, label] of [[1, 1, 'maxSessions'], [2, 1, 'maxPerAd']]) {
+      // Test maxSessions: 1, maxSessionsPerAd: 2 (unshadowed L613!) AND maxSessions: 2, maxSessionsPerAd: 1 (unshadowed L614!)!
+      for (const [mS, mA, label] of [[1, 2, 'maxSessions'], [2, 1, 'maxPerAd']]) {
         const resEx = makeFresh(w.seller, w.seller.ports, { maxSessions: mS, maxSessionsPerAd: mA });
         try {
           const ent39 = deferred();
@@ -2860,8 +2911,8 @@ test('PBT: createTermsExchange checkpoint() and restoreCheckpoint() recovery, pl
         const hash54 = hashTerms(rev54.value);
         const sBind54 = { v: 1, termsHash: hash54, role: 'seller', account: rev54.value.seller, ownMessagingKey: w.seller.pub, counterpartyMessagingKey: w.buyer.pub, notAfterSeconds: String(BASE_NOW + 5000) };
         const bBind54 = { v: 1, termsHash: hash54, role: 'buyer', account: rev54.value.buyer, ownMessagingKey: w.buyer.pub, counterpartyMessagingKey: w.seller.pub, notAfterSeconds: String(BASE_NOW + 5000) };
-        const env54Off = { ...legOfferEnv, nonce: take.value.rumorId, termsHash: hash54, body: { terms: new TextDecoder().decode(bytes54), acceptance: { binding: sBind54, signature: SIG_VALID } } };
-        const env54Acc = { ...legAcceptEnv, nonce: take.value.rumorId, termsHash: hash54, body: { revision: '1', acceptance: { binding: bBind54, signature: SIG_VALID_2 } } };
+        const env54Off = { ...legOfferEnv, nonce: take.value.rumorId, termsHash: hash54, body: { terms: new TextDecoder().decode(bytes54), acceptance: { binding: sBind54, termsSignature: SIG_VALID, bindingSignature: SIG_VALID_2 } } };
+        const env54Acc = { ...legAcceptEnv, nonce: take.value.rumorId, termsHash: hash54, body: { revision: '1', acceptance: { binding: bBind54, termsSignature: SIG_VALID, bindingSignature: SIG_VALID_2 } } };
         const wrap54Off = await craftWrap(w.seller, w.seller.pub, encodeEnvelopeV2(env54Off), envelopeTags(env54Off), BASE_NOW);
         const wrap54Acc = await craftWrap(w.buyer, w.seller.pub, encodeEnvelopeV2(env54Acc), envelopeTags(env54Acc), BASE_NOW);
         w.clock.now = BASE_NOW + 40;
@@ -2898,8 +2949,8 @@ test('PBT: createTermsExchange checkpoint() and restoreCheckpoint() recovery, pl
         const hash56 = hashTerms(rev56.value);
         const sBind56 = { v: 1, termsHash: hash56, role: 'seller', account: rev56.value.seller, ownMessagingKey: w.seller.pub, counterpartyMessagingKey: w.buyer.pub, notAfterSeconds: String(BASE_NOW + 5000) };
         const bBind56 = { v: 1, termsHash: hash56, role: 'buyer', account: rev56.value.buyer, ownMessagingKey: w.buyer.pub, counterpartyMessagingKey: w.seller.pub, notAfterSeconds: String(BASE_NOW + 5000) };
-        const env56Off = { ...legOfferEnv, nonce: take.value.rumorId, termsHash: hash56, body: { terms: new TextDecoder().decode(bytes56), acceptance: { binding: sBind56, signature: SIG_VALID } } };
-        const env56Acc = { ...legAcceptEnv, nonce: take.value.rumorId, termsHash: hash56, body: { revision: '1', acceptance: { binding: bBind56, signature: SIG_VALID_2 } } };
+        const env56Off = { ...legOfferEnv, nonce: take.value.rumorId, termsHash: hash56, body: { terms: new TextDecoder().decode(bytes56), acceptance: { binding: sBind56, termsSignature: SIG_VALID, bindingSignature: SIG_VALID_2 } } };
+        const env56Acc = { ...legAcceptEnv, nonce: take.value.rumorId, termsHash: hash56, body: { revision: '1', acceptance: { binding: bBind56, termsSignature: SIG_VALID, bindingSignature: SIG_VALID_2 } } };
         const wrap56Off = await craftWrap(w.seller, w.seller.pub, encodeEnvelopeV2(env56Off), envelopeTags(env56Off), BASE_NOW);
         const wrap56Acc = await craftWrap(w.buyer, w.seller.pub, encodeEnvelopeV2(env56Acc), envelopeTags(env56Acc), BASE_NOW);
         w.clock.now = BASE_NOW + 100;
@@ -2911,6 +2962,37 @@ test('PBT: createTermsExchange checkpoint() and restoreCheckpoint() recovery, pl
           ],
         }, w.seller.secret)).code, 'MALFORMED', `${tag}: D1-56 acceptBefore - admittedAt > MAX_PEER_ACCEPT_HORIZON_SECONDS -> MALFORMED`);
         w.clock.now = BASE_NOW + 50;
+
+        // NEW-09: idempotent restoreCheckpoint on existing accepted session MUST return early at L689 even when seenEntries > maxSeen!
+        const wIdem9 = await createWorld(rng, { d1: true, sellerOpts: { maxSeenMessages: 3, maxSeenMessagesPerSession: 3, maxSessions: 4, maxSessionsPerAd: 4 } });
+        const otherBuyer9 = await makeParty(rng);
+        const ob9Book = createOrderBook({ nowSeconds: () => wIdem9.clock.now, verifier: otherBuyer9.crypto });
+        ob9Book.ingest(wIdem9.ad);
+        const ob9Ex = createTermsExchange({ provider: PROVIDER, selfPublicKey: otherBuyer9.pub, ads: ob9Book, registry: REGISTRY, hashTerms, now: () => wIdem9.clock.now, sha256: nodeSha256 });
+        try {
+          // Open 2 sessions (seenEntries=2 < maxSeen=3), then finish offer+accept on session 1 (opening=false -> seenEntries=4 > maxSeen=3)!
+          const t9A = await wIdem9.buyer.ex.take(wIdem9.key, SET.terms.buyer, wIdem9.buyer.secret);
+          const id9A = t9A.value.sessionId;
+          assert.equal((await wIdem9.seller.ex.receive(t9A.value.recipientWrap, wIdem9.seller.secret)).ok, true, `${tag}: NEW-09 seller receives take1`);
+          const t9B = await ob9Ex.take(wIdem9.key, SET.terms.buyer, otherBuyer9.secret);
+          assert.equal((await wIdem9.seller.ex.receive(t9B.value.recipientWrap, wIdem9.seller.secret)).ok, true, `${tag}: NEW-09 seller receives take2`);
+          const b9 = makeTermsBytes({ orderId: wIdem9.orderId });
+          const sSt9 = await wIdem9.seller.ex.acceptanceStatement(id9A, b9, String(BASE_NOW + 5000));
+          const off9 = await wIdem9.seller.ex.offerWithAcceptance(id9A, b9, makeWire(sSt9.value), wIdem9.seller.secret);
+          assert.equal(off9.ok, true, `${tag}: NEW-09 seller offers (seenEntries=3)`);
+          assert.equal((await wIdem9.buyer.ex.receive(off9.value.recipientWrap, wIdem9.buyer.secret)).ok, true, `${tag}: NEW-09 buyer receives offer`);
+          const bSt9 = await wIdem9.buyer.ex.acceptanceStatement(id9A, b9, String(BASE_NOW + 5000));
+          const acc9 = await wIdem9.buyer.ex.acceptWithAcceptance(id9A, b9, makeWire(bSt9.value), wIdem9.buyer.secret);
+          assert.equal((await wIdem9.seller.ex.receive(acc9.value.recipientWrap, wIdem9.seller.secret)).ok, true, `${tag}: NEW-09 seller receives accept (seenEntries=4 > maxSeen=3)`);
+          assert.equal(wIdem9.seller.ex.replayIdCount, 4, `${tag}: NEW-09 seller replayIdCount=4 exceeds maxSeen=3`);
+          const cp9 = wIdem9.seller.ex.checkpoint(id9A);
+          assert.equal(cp9.ok, true, `${tag}: NEW-09 export accepted checkpoint`);
+          const idemRes9 = await wIdem9.seller.ex.restoreCheckpoint(cp9.value, wIdem9.seller.secret);
+          assert.equal(idemRes9.ok && idemRes9.value.id === id9A && idemRes9.value.state === 'accepted', true, `${tag}: NEW-09 idempotent restore returns early at L689 even when seenEntries > maxSeen`);
+        } finally {
+          ob9Ex.close();
+          wIdem9.close();
+        }
 
         // Capacity cap on restore: maxSessions=1 occupied by unrelated session -> LIMIT_EXCEEDED!
         const tightEx = makeFresh(w.seller, w.seller.ports, { maxSessions: 1, maxSessionsPerAd: 1 });
