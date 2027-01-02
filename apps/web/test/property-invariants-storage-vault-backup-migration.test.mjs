@@ -2726,6 +2726,7 @@ test('PBT: seeded 8-round end-to-end integration across EncryptedVaultService, E
 
       const s0 = (await vault.create(passSrc)).value;
       const expectedMap = new Map();
+      const allGeneratedRecords = [];
       let rev = 0;
 
       // 3 random commit steps mixing puts & deletes across all 5 record kinds!
@@ -2746,15 +2747,34 @@ test('PBT: seeded 8-round end-to-end integration across EncryptedVaultService, E
             const rec = makeRecord(recNum, kind, 1, `CLEAR_SECRET_R${round}_S${step}_N${recNum}`);
             muts.push({ op: 'put', record: rec });
             expectedMap.set(rid, rec);
+            allGeneratedRecords.push(rec);
           }
         }
         if (muts.length === 0) continue;
         rev = (await vault.commit(s0.sessionId, rev, muts)).value;
       }
 
-      // Zero plaintext leakage anywhere in persisted store envelopes!
+      // Zero plaintext or stored-representation leakage anywhere in persisted store envelopes!
       const rawStoreJson = JSON.stringify([...mem.rows.values()]);
-      assert.equal(rawStoreJson.includes('CLEAR_SECRET_'), false, `${rTag}: zero plaintext leaked into stored envelopes`);
+      const clearPrefixB64 = encodeBase64url(ENC.encode('CLEAR_SECRET'));
+      const storedEnv0 = mem.rows.get(s0.profileId);
+      const sortedLiveRecs = [...expectedMap.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      const liveSnapBytes = encodeSnapshot(makeSnapshot(s0.profileId, storedEnv0.keyId, rev, sortedLiveRecs));
+      const liveSnapUtf8 = DEC.decode(liveSnapBytes);
+      const liveSnapB64 = encodeBase64url(liveSnapBytes);
+      assert.equal(allGeneratedRecords.length > 0, true, `${rTag}: round generated at least one secret record`);
+      assert.equal(
+        rawStoreJson.includes('CLEAR_SECRET_') ||
+          rawStoreJson.includes(clearPrefixB64) ||
+          rawStoreJson.includes(passSrc) ||
+          rawStoreJson.includes(liveSnapUtf8) ||
+          rawStoreJson.includes(liveSnapB64) ||
+          allGeneratedRecords.some(
+            rec => rawStoreJson.includes(rec.payload) || rawStoreJson.includes(rec.id) || rawStoreJson.includes(JSON.stringify(rec)),
+          ),
+        false,
+        `${rTag}: zero plaintext, base64url payloads, record IDs, passphrases, or encoded snapshots leaked into stored envelopes`,
+      );
 
       // readPersisted matches expected state & export + verifyBackup match exact SHA-256!
       const persisted = (await vault.readPersisted(s0.sessionId)).value;
@@ -2790,9 +2810,21 @@ test('PBT: seeded 8-round end-to-end integration across EncryptedVaultService, E
       const rslRecs = (await vault.list(rslSess.sessionId)).value;
       assert.equal(rslRecs.length === expectedMap.size && rslRecs.every(r => r.schemaVersion === 3), true, `${rTag}: resealed profile has all records at v3 under fresh key`);
 
-      // All 3 distinct profiles coexist cleanly in listProfiles!
+      // All 3 distinct profiles coexist cleanly in listProfiles with zero encoded-payload or passphrase leakage!
       const allProfiles = (await vault.listProfiles()).value.profileIds;
       assert.equal(new Set(allProfiles).size === 3 && allProfiles.includes(s0.profileId) && allProfiles.includes(restReceipt.newProfileId) && allProfiles.includes(rslReceipt.newProfileId), true, `${rTag}: source, restored & resealed profiles coexist cleanly`);
+      const finalStoreJson = JSON.stringify([...mem.rows.values()]);
+      assert.equal(
+        finalStoreJson.includes('CLEAR_SECRET_') ||
+          finalStoreJson.includes(clearPrefixB64) ||
+          finalStoreJson.includes(passSrc) ||
+          finalStoreJson.includes(passDst) ||
+          finalStoreJson.includes(passReseal) ||
+          allGeneratedRecords.some(rec => finalStoreJson.includes(rec.payload) || finalStoreJson.includes(rec.id)) ||
+          rslRecs.some(rec => finalStoreJson.includes(rec.payload) || finalStoreJson.includes(rec.id)),
+        false,
+        `${rTag}: zero plaintext, migrated/resealed payloads, record IDs, or passphrases leaked across all 3 persisted envelopes`,
+      );
 
       // Recovery slot must be clean after every round!
       const checkSlot = claimRecoverySlot();
