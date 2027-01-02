@@ -596,10 +596,14 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
   const contractWalletCode = '0x60806040526004361061001c5700';
   let peerBlockReads = 0;
   let peerWalletCodeReads = 0;
+  let peerChainIdReads = 0;
+  let peerGenesisReads = 0;
   const ethCallsObserved = [];
   const rpcState = {
     chainIdHex: '0x7a69',
+    secondChainIdHex: '0x7a69',
     genesisHash,
+    secondGenesisHash: genesisHash,
     blockNumberHex: '0x64',
     blockHash: anchorHash,
     blockTimestampHex: `0x${(nowSec - 10).toString(16)}`,
@@ -616,11 +620,14 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
   const rpcRequest = async ({ method, params = [] }) => {
     switch (method) {
       case 'eth_chainId':
-        return rpcState.chainIdHex;
+        peerChainIdReads++;
+        return peerChainIdReads === 1 ? rpcState.chainIdHex : rpcState.secondChainIdHex;
       case 'eth_getBlockByNumber': {
         const tagArg = params[0];
         if (tagArg === '0x0') {
-          return { number: '0x0', hash: rpcState.genesisHash, timestamp: '0x1' };
+          peerGenesisReads++;
+          const gHash = peerGenesisReads === 1 ? rpcState.genesisHash : rpcState.secondGenesisHash;
+          return { number: '0x0', hash: gHash, timestamp: '0x1' };
         }
         peerBlockReads++;
         const hash = rpcState.reorgRepeatedBlock && peerBlockReads >= 2 ? `0x${'dd'.repeat(32)}` : rpcState.blockHash;
@@ -883,15 +890,33 @@ test('PBT: cross-layer D1 Peer-Acceptance vectors, EOA/ERC-1271/EIP-7702/ERC-649
       assert.equal(reorgRes.ok === false && reorgRes.code === 'INTEGRITY_FAILURE', true, `${tag}: repeated-block reorg fails INTEGRITY_FAILURE`);
       rpcState.reorgRepeatedBlock = false;
 
+      peerChainIdReads = 0;
       rpcState.chainIdHex = '0x1';
+      rpcState.secondChainIdHex = '0x7a69';
       const rpcWrongChain = await ports.verifier.verify(makeReq(sellerStmt));
-      assert.equal(rpcWrongChain.ok === false && rpcWrongChain.code === 'WRONG_CHAIN', true, `${tag}: RPC eth_chainId mismatch fails WRONG_CHAIN`);
+      assert.equal(rpcWrongChain.ok === false && rpcWrongChain.code === 'WRONG_CHAIN', true, `${tag}: initial RPC eth_chainId mismatch fails WRONG_CHAIN`);
       rpcState.chainIdHex = '0x7a69';
 
-      rpcState.genesisHash = `0x${'ee'.repeat(32)}`;
+      peerChainIdReads = 0;
+      rpcState.secondChainIdHex = '0x1';
+      const rpcFinalChainDrift = await ports.verifier.verify(makeReq(sellerStmt));
+      assert.equal(rpcFinalChainDrift.ok === false && rpcFinalChainDrift.code === 'WRONG_CHAIN', true, `${tag}: final RPC eth_chainId drift fails WRONG_CHAIN`);
+      rpcState.secondChainIdHex = '0x7a69';
+
+      const badPeerGen = `0x${'ee'.repeat(32)}`;
+      peerGenesisReads = 0;
+      rpcState.genesisHash = badPeerGen;
+      rpcState.secondGenesisHash = badPeerGen;
       const rpcWrongGenesis = await ports.verifier.verify(makeReq(sellerStmt));
-      assert.equal(rpcWrongGenesis.ok === false && rpcWrongGenesis.code === 'WRONG_CHAIN', true, `${tag}: RPC genesisHash mismatch fails WRONG_CHAIN`);
+      assert.equal(rpcWrongGenesis.ok === false && rpcWrongGenesis.code === 'WRONG_CHAIN', true, `${tag}: initial RPC genesisHash mismatch fails WRONG_CHAIN`);
       rpcState.genesisHash = genesisHash;
+      rpcState.secondGenesisHash = genesisHash;
+
+      peerGenesisReads = 0;
+      rpcState.secondGenesisHash = badPeerGen;
+      const rpcFinalGenesisDrift = await ports.verifier.verify(makeReq(sellerStmt));
+      assert.equal(rpcFinalGenesisDrift.ok === false && rpcFinalGenesisDrift.code === 'WRONG_CHAIN', true, `${tag}: final RPC genesisHash drift fails WRONG_CHAIN`);
+      rpcState.secondGenesisHash = genesisHash;
 
       rpcState.escrowCode = '0x6000';
       const badEscrowCode = await ports.verifier.verify(makeReq(sellerStmt));
@@ -1130,8 +1155,13 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
     assert.equal(emptySig.ok === false && emptySig.error.code === 'LIMIT_EXCEEDED', true, `${tag}: empty 0-byte signature fails LIMIT_EXCEEDED`);
     const hugeSig = await verifier.verify({ ...baseInput(), signature: new Uint8Array(CONTRACT_ACCEPTANCE_LIMITS.signatureBytes + 1) });
     assert.equal(hugeSig.ok === false && hugeSig.error.code === 'LIMIT_EXCEEDED', true, `${tag}: >4096B signature fails LIMIT_EXCEEDED`);
+    resetCounters();
+    rpcCfg.chainIdHex = '0x1';
+    rpcCfg.secondChainIdHex = '0x1';
     const domainMismatch = await verifier.verify({ ...baseInput(), domain: { ...v2Fixture.domain, chainId: '1' } });
     assert.equal(domainMismatch.ok === false && domainMismatch.error.code === 'WRONG_CHAIN', true, `${tag}: caller domain mismatching registry fails WRONG_CHAIN`);
+    assert.equal(chainIdReadCount, 0, `${tag}: registry domain mismatch fails fast before any RPC call`);
+    resetCounters();
     const ac = new AbortController();
     ac.abort();
     const aborted = await verifier.verify(baseInput(), ac.signal);
@@ -1159,7 +1189,9 @@ test('PBT: cross-layer createContractAcceptanceVerifier EIP-1271 read-only obser
     assert.equal(finalChainDrift.ok === false && finalChainDrift.error.code === 'WRONG_CHAIN', true, `${tag}: final eth_chainId recheck drift fails WRONG_CHAIN`);
 
     resetCounters();
-    rpcCfg.genesisHash = `0x${'ee'.repeat(32)}`;
+    const badGen = `0x${'ee'.repeat(32)}`;
+    rpcCfg.genesisHash = badGen;
+    rpcCfg.secondGenesisHash = badGen;
     const wrongGenesis = await verifier.verify(baseInput());
     assert.equal(wrongGenesis.ok === false && wrongGenesis.error.code === 'WRONG_CHAIN', true, `${tag}: initial wrong genesis hash fails WRONG_CHAIN`);
 
@@ -1989,6 +2021,13 @@ test('PBT: cross-layer Solana policy, 9x9 intent transition matrix, D9 sendMarke
         const prepCancel = await prepareIntent(ctx, bound, plan, null);
         assert.equal(prepCancel.record.state, 'prepared', `${tag}: prepareIntent writes prepared record`);
         await recheckPreparedBlockhash(ctx, bound, prepCancel.record, plan);
+        // recheckPreparedBlockhash refuses height > lastValidBlockHeight with EXPIRED (even while isBlockhashValid=true)!
+        cluster.handle = input => (input.method === 'getBlockHeight' ? Number(prepCancel.record.lastValidBlockHeight) + 1 : undefined);
+        await assert.rejects(
+          () => recheckPreparedBlockhash(ctx, bound, prepCancel.record, plan),
+          err => failureOf(err) === 'EXPIRED',
+          `${tag}: recheckPreparedBlockhash refuses blockHeight > lastValidBlockHeight with EXPIRED`,
+        );
         // recheckPreparedBlockhash refuses expired blockhash when isBlockhashValid returns false!
         cluster.handle = input => (input.method === 'isBlockhashValid' ? { context: { slot: cluster.slot }, value: false } : undefined);
         await assert.rejects(
