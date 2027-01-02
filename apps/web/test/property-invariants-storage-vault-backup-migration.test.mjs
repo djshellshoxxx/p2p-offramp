@@ -503,9 +503,16 @@ test('PBT: vault-crypto.ts & recovery-slot.ts AAD binding, zeroization, decryptR
     disposeMaterial(openedReal.material);
   }
 
-  // 4. Pre-crypto validation bounds (revision !== 0, empty passphrase on create/open, invalid envelope before KDF)!
+  // 4. Pre-crypto validation bounds (malformed snapshot, revision !== 0, empty passphrase on create/open, invalid envelope before KDF)!
   const fast1 = makeFastProvider(seed + 1);
   const dBeforeBad = fast1.stats.deriveKeyCalls;
+  const eBeforeBad = fast1.stats.encryptCalls;
+  await expectError(
+    () => createEnvelope({ ...validSnap0, profileId: 'bad' }, PASS_A, fast1.provider),
+    ValidationError,
+    'INVALID_INPUT',
+    `${tag}: createEnvelope rejects malformed snapshot before crypto`,
+  );
   await expectError(
     () => createEnvelope(makeSnapshot(hexId(1), hexId(2), 1, []), PASS_A, fast1.provider),
     ValidationError,
@@ -532,7 +539,7 @@ test('PBT: vault-crypto.ts & recovery-slot.ts AAD binding, zeroization, decryptR
     'INVALID_INPUT',
     `${tag}: openEnvelope rejects wrong iterations before KDF`,
   );
-  assert.equal(fast1.stats.deriveKeyCalls, dBeforeBad, `${tag}: invalid create/open made 0 KDF calls`);
+  assert.equal(fast1.stats.deriveKeyCalls === dBeforeBad && fast1.stats.encryptCalls === eBeforeBad, true, `${tag}: invalid create/open made 0 KDF & 0 encrypt calls`);
 
   // 5. Complete fast-provider AAD tamper, wrong passphrase, zeroization on openEnvelope (success & failure), defensive copy, rawKey length !== 32, inner mismatch & NotSupportedError!
   const fast2 = makeFastProvider(seed + 2);
@@ -774,6 +781,14 @@ test('PBT: vault-crypto.ts & recovery-slot.ts AAD binding, zeroization, decryptR
     await expectError(() => encryptRevision(openedB.material, makeSnapshot(validSnap0.profileId, validSnap0.keyId, 4, []), 2), ValidationError, 'INVALID_INPUT', `${tag}: snapshot.revision !== expectedRevision + 1 -> ValidationError`);
     await expectError(() => encryptRevision(openedB.material, makeSnapshot(hexId(91), validSnap0.keyId, 3, []), 2), ValidationError, 'INVALID_INPUT', `${tag}: snapshot.profileId mismatch -> ValidationError`);
     await expectError(() => encryptRevision(openedB.material, makeSnapshot(validSnap0.profileId, hexId(92), 3, []), 2), ValidationError, 'INVALID_INPUT', `${tag}: snapshot.keyId mismatch -> ValidationError`);
+    const encBeforeMalformedRev = fastBudget.stats.encryptCalls;
+    await expectError(
+      () => encryptRevision(openedB.material, makeSnapshot(validSnap0.profileId, validSnap0.keyId, 3, [{ ...makeRecord(1), id: 'bad' }]), 2),
+      ValidationError,
+      'INVALID_INPUT',
+      `${tag}: encryptRevision rejects malformed snapshot record before crypto`,
+    );
+    assert.equal(fastBudget.stats.encryptCalls, encBeforeMalformedRev, `${tag}: malformed encryptRevision snapshot made 0 encrypt calls`);
 
     // Exact attempt budget on createEnvelope handle (starts at 1, already did 2 encryptions -> attempts=3 -> 4093 left)!
     fastBudget.hooks.onEncrypt = async () => { throw new Error('sim-fail'); };
@@ -919,9 +934,11 @@ test('PBT: EncryptedBackupService error normalization, slot exclusion, exportWit
     }
     await expectError(() => sharedSvc.export(hexId(999)), BackupError, 'NOT_FOUND', `${tag}: export missing profile -> NOT_FOUND`);
 
-    // Mismatched stored envelope profileId -> INVALID_INPUT!
+    // Mismatched stored envelope profileId -> INVALID_INPUT; unsupported version + mismatched profileId -> UNSUPPORTED_VERSION via parseVaultEnvelope before profileId check!
     memShared.hooks.onGet = async () => ({ ...structuredClone(memShared.rows.get(sess.profileId)), profileId: hexId(888) });
     await expectError(() => sharedSvc.export(sess.profileId), BackupError, 'INVALID_INPUT', `${tag}: export mismatched stored profileId -> INVALID_INPUT`);
+    memShared.hooks.onGet = async () => ({ ...structuredClone(memShared.rows.get(sess.profileId)), version: 2, profileId: hexId(888) });
+    await expectError(() => sharedSvc.export(sess.profileId), BackupError, 'UNSUPPORTED_VERSION', `${tag}: export parses stored envelope before profileId check -> UNSUPPORTED_VERSION`);
     memShared.hooks.onGet = null;
 
     // Mid-flight abort & invalidation inside store.get -> CANCELLED / LOCKED with 0 digestCalls!
@@ -981,10 +998,38 @@ test('PBT: EncryptedBackupService error normalization, slot exclusion, exportWit
     // 5. restore() complete refusal, staged abort & durability matrix!
     await expectError(() => sharedSvc.restore(exportedBytes, PASS_A, PASS_B, undefined, 'not-a-fn'), BackupError, 'INVALID_INPUT', `${tag}: restore non-function assertCurrent -> INVALID_INPUT`);
     await expectError(() => sharedSvc.restore(new Uint8Array([1, 2]), PASS_A, PASS_B, undefined, () => { throw new Error('stale'); }), BackupError, 'CANCELLED', `${tag}: restore throwing assertCurrent fires before parseBackupBytes -> CANCELLED`);
+    const digBeforeInvAssert = fp.stats.digestCalls;
     const kdfBeforeInvAssert = fp.stats.deriveKeyCalls;
     const addBeforeInvAssert = memShared.calls.add;
-    await expectError(() => sharedSvc.restore(exportedBytes, PASS_A, PASS_B, undefined, () => { memShared.invalidate(); }), BackupError, 'LOCKED', `${tag}: restore invalidation inside assertCurrent -> LOCKED via trailing sessionGuard`);
-    assert.equal(fp.stats.deriveKeyCalls === kdfBeforeInvAssert && memShared.calls.add === addBeforeInvAssert, true, `${tag}: restore invalidation inside assertCurrent made 0 KDF/add calls`);
+    await expectError(() => sharedSvc.restore(new Uint8Array([1, 2]), PASS_A, PASS_B, undefined, () => { memShared.invalidate(); }), BackupError, 'LOCKED', `${tag}: restore invalidation inside assertCurrent -> LOCKED before parseBackupBytes via trailing sessionGuard`);
+    assert.equal(
+      fp.stats.digestCalls === digBeforeInvAssert && fp.stats.deriveKeyCalls === kdfBeforeInvAssert && memShared.calls.add === addBeforeInvAssert,
+      true,
+      `${tag}: restore invalidation inside assertCurrent made 0 digest/KDF/add calls`,
+    );
+
+    // Leading sessionGuard() inside restore guard runs BEFORE assertCurrent: store invalidation during digest -> LOCKED without re-invoking throwing assertCurrent!
+    let leadAssertCalls = 0;
+    let leadThrowArmed = false;
+    fp.hooks.onDigest = async (alg, data) => {
+      leadThrowArmed = true;
+      memShared.invalidate();
+      return webcrypto.subtle.digest(alg, data);
+    };
+    try {
+      await expectError(
+        () => sharedSvc.restore(exportedBytes, PASS_A, PASS_B, undefined, () => {
+          leadAssertCalls++;
+          if (leadThrowArmed) throw new Error('late-stale');
+        }),
+        BackupError,
+        'LOCKED',
+        `${tag}: restore leading sessionGuard precedes throwing assertCurrent after store invalidation -> LOCKED`,
+      );
+    } finally {
+      fp.hooks.onDigest = null;
+    }
+    assert.equal(leadAssertCalls, 1, `${tag}: leading sessionGuard stopped before re-invoking assertCurrent on invalidated restore`);
     await expectError(() => sharedSvc.restore(new Uint8Array([1, 2]), PASS_A, PASS_B), BackupError, 'INVALID_INPUT', `${tag}: restore malformed bytes -> INVALID_INPUT`);
 
     // Independent SHA-256 verification of backup checksum against canonicalEnvelopeBytes + empty passphrase before checksum + mismatch refusal (0 KDF calls)!
@@ -1277,7 +1322,7 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     ['validate-truthy-non-bool', 'INVALID_INPUT', { schemaValidate: () => 'ok' }],
     ['target-validate-false', 'INVALID_INPUT', { schemaValidate: (k, v) => !(k === 'trade' && v === 2) }],
     ['step-throws', 'INVALID_INPUT', { stepMigrate: () => { throw new Error('step-boom'); } }],
-    ['step-non-uint8', 'INVALID_INPUT', { stepMigrate: () => 'not-bytes' }],
+    ['step-non-uint8', 'INVALID_INPUT', { stepMigrate: () => Array.from(ENC.encode('v2:ok')) }],
     ['step-over-max-payload', 'LIMIT_EXCEEDED', { stepMigrate: () => new Uint8Array(MAX_PAYLOAD_BYTES + 1) }],
   ]) {
     const rBad = makeRegistryForVersions({ ...baseCurr, trade: 2 }, { trade: 2 }, extra);
@@ -1313,7 +1358,7 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
       `${tag}: plan returns frozen MigrationPlan with exact changes`,
     );
 
-    // Apply pre-aborted -> CANCELLED (before #candidate & before plan check); mismatched/null plan -> CONFLICT!
+    // Apply pre-aborted -> CANCELLED (before #candidate & before plan check); mismatched sourceProfileId/sourceRevision/changes/null plan -> CONFLICT!
     const preAb = new AbortController();
     preAb.abort();
     assert.equal((await migSvc.apply(sess, plan1, preAb.signal)).error.code, 'CANCELLED', `${tag}: apply pre-aborted -> CANCELLED`);
@@ -1328,16 +1373,42 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     };
     assert.equal((await new RecordMigrationService(preAbSpyVault, regV2).apply(sess, null, preAb.signal)).error.code, 'CANCELLED', `${tag}: pre-aborted apply short-circuits before captureSession`);
     assert.equal(preAbCaptureCalls, 0, `${tag}: pre-aborted apply made 0 captureSession calls`);
+    assert.equal((await migSvc.apply(sess, { ...plan1, sourceProfileId: hexId(777) })).error.code, 'CONFLICT', `${tag}: apply mismatched sourceProfileId -> CONFLICT`);
     assert.equal((await migSvc.apply(sess, { ...plan1, sourceRevision: 0 })).error.code, 'CONFLICT', `${tag}: apply mismatched sourceRevision -> CONFLICT`);
+    assert.equal((await migSvc.apply(sess, { ...plan1, changes: [] })).error.code, 'CONFLICT', `${tag}: apply mismatched plan.changes -> CONFLICT`);
     assert.equal((await migSvc.apply(sess, null)).error.code, 'CONFLICT', `${tag}: apply null plan -> CONFLICT`);
+
+    // Apply forwards live AbortSignal into vault.commit (aborted during commit's store.get -> CANCELLED with 0 CAS writes)!
+    const abApplyCommit = new AbortController();
+    const casBeforeAbApply = mem.calls.compareAndSwap;
+    mem.hooks.onGet = async pid => {
+      abApplyCommit.abort();
+      return structuredClone(mem.rows.get(pid));
+    };
+    try {
+      assert.equal((await migSvc.apply(sess, plan1, abApplyCommit.signal)).error.code, 'CANCELLED', `${tag}: apply forwards signal to vault.commit -> CANCELLED`);
+    } finally {
+      mem.hooks.onGet = null;
+    }
+    assert.equal(mem.calls.compareAndSwap, casBeforeAbApply, `${tag}: aborted apply commit made 0 CAS writes`);
 
     // Apply happy path -> verified: true!
     const applied1 = (await migSvc.apply(sess, plan1)).value;
     assert.equal(applied1.profileId === sess.profileId && applied1.revision === 2 && applied1.verified === true, true, `${tag}: apply commits & verifies via readPersisted`);
 
-    // Empty migration plan -> assertFresh (0 commits!), verified: true!
+    // Empty migration plan forwards signal into assertFresh, and succeeds with 0 commits!
     const emptyPlan = (await migSvc.plan({ ...sess, revision: 2 })).value;
     assert.equal(emptyPlan.changes.length, 0, `${tag}: second plan has 0 changes`);
+    const abEmptyFresh = new AbortController();
+    mem.hooks.onGet = async pid => {
+      abEmptyFresh.abort();
+      return structuredClone(mem.rows.get(pid));
+    };
+    try {
+      assert.equal((await migSvc.apply({ ...sess, revision: 2 }, emptyPlan, abEmptyFresh.signal)).error.code, 'CANCELLED', `${tag}: empty apply forwards signal to vault.assertFresh -> CANCELLED`);
+    } finally {
+      mem.hooks.onGet = null;
+    }
     const casBeforeEmpty = mem.calls.compareAndSwap;
     const emptyApplied = (await migSvc.apply({ ...sess, revision: 2 }, emptyPlan)).value;
     assert.equal(emptyApplied.revision === 2 && emptyApplied.verified === true && mem.calls.compareAndSwap === casBeforeEmpty, true, `${tag}: empty apply checks assertFresh with 0 CAS writes`);
@@ -1403,7 +1474,7 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     const resUnchangedStale = (await migV7.apply({ ...sess, revision: 6 }, planV7)).value;
     assert.equal(resUnchangedStale.revision === 7 && resUnchangedStale.verified === false, true, `${tag}: readPersisted unchanged record downgraded below target -> verified:false`);
 
-    // Synthetic vault stubs: lease null before/after list, revision drift, ValidationError & MigrationError getter-code in failed(), non-empty commit failure, assertFresh distinct error!
+    // Synthetic vault stubs: lease null before/after list, revision drift, ValidationError & MigrationError getter/bogus-code in failed(), non-empty commit failure, assertFresh distinct error!
     let leaseDisposedCount = 0;
     let migGetterHits = 0;
     const driftStub = (mode) => ({
@@ -1433,6 +1504,7 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
           Object.defineProperty(err, 'code', { configurable: true, get() { migGetterHits++; return 'CONFLICT'; } });
           throw err;
         }
+        if (mode === 'bogus-mig-code') throw new MigrationError('BOGUS');
         if (mode === 'commit-fail') return { ok: true, value: [makeRecord(1, 'trade', 1, 't1')] };
         return { ok: true, value: [] };
       },
@@ -1454,9 +1526,11 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     assert.equal(badPayloadRes.ok === false && badPayloadRes.error.code === 'INVALID_INPUT' && badPayloadRes.error.retryable === false, true, `${tag}: ValidationError from invalid base64url payload mapped to INVALID_INPUT`);
     const getterMigRes = await new RecordMigrationService(driftStub('getter-mig-err'), regNoop).plan(sess);
     assert.equal(getterMigRes.ok === false && getterMigRes.error.code === 'STORAGE_UNAVAILABLE' && getterMigRes.error.retryable === true && migGetterHits === 0, true, `${tag}: MigrationError with getter code ignored without invoking getter`);
+    const bogusCodeRes = await new RecordMigrationService(driftStub('bogus-mig-code'), regNoop).plan(sess);
+    assert.equal(bogusCodeRes.ok === false && bogusCodeRes.error.code === 'STORAGE_UNAVAILABLE' && bogusCodeRes.error.retryable === true, true, `${tag}: MigrationError with unrecognized code falls back to STORAGE_UNAVAILABLE`);
     const foreignFail = await new RecordMigrationService(driftStub('list-throw'), regNoop).plan(sess);
     assert.equal(foreignFail.error.code === 'STORAGE_UNAVAILABLE' && foreignFail.error.retryable === true, true, `${tag}: foreign throw -> retryable STORAGE_UNAVAILABLE`);
-    assert.equal(leaseDisposedCount, 7, `${tag}: #candidate disposes lease on every failure path`);
+    assert.equal(leaseDisposedCount, 8, `${tag}: #candidate disposes lease on every failure path`);
     const stubPlan = { sourceProfileId: sess.profileId, sourceRevision: 1, changes: [] };
     assert.equal((await new RecordMigrationService(driftStub('fresh-mismatch'), regNoop).apply(sess, stubPlan)).error.code, 'CONFLICT', `${tag}: assertFresh revision mismatch -> CONFLICT`);
     assert.equal((await new RecordMigrationService(driftStub('fresh-err'), regNoop).apply(sess, stubPlan)).error.code, 'LOCKED', `${tag}: assertFresh error code propagated faithfully`);
@@ -1499,7 +1573,7 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     const mut3 = Array.from({ length: 3 }, (_, i) => ({ op: 'put', record: makeRecord(2001 + i, 'trade', 1, `x${i + 1}`) }));
     assert.equal((await vault.commit(bigSess.sessionId, 2, mut3)).value, 3, `${tag}: commit 3 more records (total 260) ok`);
 
-    // 4. InternalMigrationResealer: defensive map copy, unknown/non-string migrationId, BUSY slot, happy 260-record fresh-key reseal!
+    // 4. InternalMigrationResealer: defensive map copy, unknown/non-string migrationId, frozen BUSY singleton, AbortSignal forwarding, happy 260-record fresh-key reseal!
     const regMap = new Map([['trade-v2', regV2]]);
     const resealer = new InternalMigrationResealer(vault, regMap);
     regMap.clear(); // mutating caller's map MUST NOT remove registered migration!
@@ -1512,10 +1586,19 @@ test('PBT: MigrationRegistry, RecordMigrationService & InternalMigrationResealer
     const slotHold = claimRecoverySlot();
     try {
       const busyRes = await resealer.migrateAndReseal(reqBase, PASS_B);
-      assert.equal(busyRes.ok === false && busyRes.error.code === 'BUSY' && busyRes.error.retryable === false, true, `${tag}: resealer while slot held -> BUSY`);
+      assert.equal(
+        Object.isFrozen(busyRes) && Object.isFrozen(busyRes.error) &&
+          busyRes.ok === false && busyRes.error.code === 'BUSY' && busyRes.error.retryable === false,
+        true,
+        `${tag}: resealer while slot held -> deeply frozen BUSY singleton`,
+      );
     } finally {
       slotHold();
     }
+
+    const addWsBeforeResealAb = mem.calls.addWithSource;
+    assert.equal((await resealer.migrateAndReseal(reqBase, PASS_B, preAb.signal)).error.code, 'CANCELLED', `${tag}: resealer forwards AbortSignal to resealSnapshot -> CANCELLED`);
+    assert.equal(mem.calls.addWithSource, addWsBeforeResealAb, `${tag}: aborted resealer made 0 addWithSource calls`);
 
     const resealReceipt = (await resealer.migrateAndReseal(reqBase, PASS_B)).value;
     assert.equal(
@@ -1741,6 +1824,25 @@ test('PBT: EncryptedVaultService lifecycle/idle clock, create/unlock/listProfile
     const createdTrapped = await vault.create(PASS_A, trappedSig);
     assert.equal(createdTrapped.ok && ownTrapHits === 0, true, `${tag}: create bypasses own AbortSignal traps via primordial Reflect.apply`);
     vault.lock(createdTrapped.value.sessionId);
+
+    // create: abort & lockAll() during createEnvelope (onEncrypt) -> CANCELLED / LOCKED with 0 store.add calls!
+    const addBeforeCreateEnc = mem.calls.add;
+    const abCreateEnc = new AbortController();
+    fp.hooks.onEncrypt = async (_alg, _k, _d, orig) => {
+      abCreateEnc.abort();
+      return orig();
+    };
+    try {
+      assert.equal((await vault.create(PASS_A, abCreateEnc.signal)).error.code, 'CANCELLED', `${tag}: create abort in createEnvelope -> CANCELLED`);
+      fp.hooks.onEncrypt = async (_alg, _k, _d, orig) => {
+        vault.lockAll();
+        return orig();
+      };
+      assert.equal((await vault.create(PASS_A)).error.code, 'LOCKED', `${tag}: create lockAll in createEnvelope -> LOCKED`);
+    } finally {
+      fp.hooks.onEncrypt = null;
+    }
+    assert.equal(mem.calls.add, addBeforeCreateEnc, `${tag}: create guard after createEnvelope skipped store.add`);
 
     // create: lockAll() during store.add aborts pending controller.signal and returns LOCKED (not CANCELLED)!
     const addIn = deferred();
@@ -2050,9 +2152,38 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
       `${tag}: commit onGet abort skipped encrypt/CAS and preserved live session`,
     );
 
-    // assertCurrent throw in commit -> CANCELLED (does NOT lock session!); VaultStorageError('QUOTA_EXCEEDED') -> retryable QUOTA_EXCEEDED (does NOT lock)!
+    // assertCurrent throw in commit -> CANCELLED (does NOT lock session!); assertCurrent locking without throwing -> LOCKED with 0 get/encrypt/CAS calls!
     assert.equal((await vault.commit(s.sessionId, 2, [{ op: 'delete', id: hexId(30) }], undefined, () => { throw new Error('stale-op'); })).error.code, 'CANCELLED', `${tag}: commit assertCurrent throw -> CANCELLED`);
     assert.equal((await vault.list(s.sessionId)).ok, true, `${tag}: commit assertCurrent CANCELLED preserves live session`);
+
+    const sCommitAssertLock = (await vault.unlock(s.profileId, PASS_A)).value;
+    const getBeforeCommitAL = mem.calls.get;
+    const encBeforeCommitAL = fp.stats.encryptCalls;
+    const casBeforeCommitAL = mem.calls.compareAndSwap;
+    assert.equal(
+      (await vault.commit(sCommitAssertLock.sessionId, 2, [{ op: 'delete', id: hexId(30) }], undefined, () => { vault.lock(sCommitAssertLock.sessionId); })).error.code,
+      'LOCKED',
+      `${tag}: commit lock inside assertCurrent -> LOCKED via trailing #guard`,
+    );
+    assert.equal(
+      mem.calls.get === getBeforeCommitAL && fp.stats.encryptCalls === encBeforeCommitAL && mem.calls.compareAndSwap === casBeforeCommitAL,
+      true,
+      `${tag}: commit lock inside assertCurrent made 0 get/encrypt/CAS calls`,
+    );
+
+    // Mid-flight external abort inside encryptRevision (onEncrypt) during commit -> CANCELLED with 0 CAS writes!
+    const abCommitEnc = new AbortController();
+    const casBeforeAbCommitEnc = mem.calls.compareAndSwap;
+    fp.hooks.onEncrypt = async (_alg, _k, _d, orig) => {
+      abCommitEnc.abort();
+      return orig();
+    };
+    try {
+      assert.equal((await vault.commit(s.sessionId, 2, [{ op: 'delete', id: hexId(30) }], abCommitEnc.signal)).error.code, 'CANCELLED', `${tag}: commit abort in encryptRevision -> CANCELLED`);
+    } finally {
+      fp.hooks.onEncrypt = null;
+    }
+    assert.equal(mem.calls.compareAndSwap, casBeforeAbCommitEnc, `${tag}: commit guard after encryptRevision skipped CAS`);
 
     // External abort during onCas -> controller.signal aborted & CANCELLED (session stays live)!
     const casExtAb = new AbortController();
@@ -2133,12 +2264,55 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     assert.equal(casUnavailRes.error.code === 'STORAGE_UNAVAILABLE' && casUnavailRes.error.retryable === true, true, `${tag}: onCas VaultStorageError(STORAGE_UNAVAILABLE) retryable`);
     assert.equal((await vault.list(sCasUnavail.sessionId)).error.code, 'LOCKED', `${tag}: onCas VaultStorageError(STORAGE_UNAVAILABLE) locks session`);
 
-    // 2. readPersisted & assertFresh!
+    // 2. readPersisted, assertFresh & per-session state.tail serialization across commit -> readPersisted / assertFresh / resealSnapshot!
     assert.equal((await vault.readPersisted(s.sessionId, {})).error.code, 'INVALID_INPUT', `${tag}: readPersisted bad signal -> INVALID_INPUT`);
     assert.equal((await vault.assertFresh(s.sessionId, {})).error.code, 'INVALID_INPUT', `${tag}: assertFresh bad signal -> INVALID_INPUT`);
     const persisted2 = (await vault.readPersisted(s.sessionId)).value;
     assert.deepEqual(persisted2.map(r => r.id), [hexId(10), hexId(30)], `${tag}: readPersisted decrypts exact persisted records`);
     assert.equal((await vault.assertFresh(s.sessionId)).value, 2, `${tag}: assertFresh returns current revision 2`);
+
+    const sTail = (await vault.create(PASS_A)).value;
+    const rpIn = deferred();
+    const rpHold = deferred();
+    mem.hooks.onCas = async () => { rpIn.resolve(); await rpHold.promise; return undefined; };
+    const pTailC1 = vault.commit(sTail.sessionId, 0, [{ op: 'put', record: makeRecord(81, 'trade', 1, 'tail-rp') }]);
+    await rpIn.promise;
+    const pTailRp = vault.readPersisted(sTail.sessionId);
+    await (async () => {})();
+    await (async () => {})();
+    mem.hooks.onCas = null;
+    rpHold.resolve();
+    const [tailC1Res, tailRpRes] = await Promise.all([pTailC1, pTailRp]);
+    assert.equal(tailC1Res.value, 1, `${tag}: tail commit 1 succeeds`);
+    assert.deepEqual(tailRpRes.value.map(r => r.id), [hexId(81)], `${tag}: readPersisted waits in state.tail and observes newly committed record`);
+
+    const afIn = deferred();
+    const afHold = deferred();
+    mem.hooks.onCas = async () => { afIn.resolve(); await afHold.promise; return undefined; };
+    const pTailC2 = vault.commit(sTail.sessionId, 1, [{ op: 'put', record: makeRecord(82, 'chat', 1, 'tail-af') }]);
+    await afIn.promise;
+    const pTailAf = vault.assertFresh(sTail.sessionId);
+    await (async () => {})();
+    await (async () => {})();
+    mem.hooks.onCas = null;
+    afHold.resolve();
+    const [tailC2Res, tailAfRes] = await Promise.all([pTailC2, pTailAf]);
+    assert.equal(tailC2Res.value === 2 && tailAfRes.value === 2, true, `${tag}: assertFresh waits in state.tail and returns updated revision 2`);
+
+    const tailEnv2 = (await vault.exportEncrypted(sTail.profileId)).value;
+    const rsTailIn = deferred();
+    const rsTailHold = deferred();
+    mem.hooks.onCas = async () => { rsTailIn.resolve(); await rsTailHold.promise; return undefined; };
+    const pTailC3 = vault.commit(sTail.sessionId, 2, [{ op: 'put', record: makeRecord(83, 'journal', 1, 'tail-rs') }]);
+    await rsTailIn.promise;
+    const pTailRs = vault.resealSnapshot(sTail.sessionId, tailEnv2.keyId, 3, recs => recs, PASS_B);
+    await (async () => {})();
+    await (async () => {})();
+    mem.hooks.onCas = null;
+    rsTailHold.resolve();
+    const [tailC3Res, tailRsRes] = await Promise.all([pTailC3, pTailRs]);
+    assert.equal(tailC3Res.value === 3 && tailRsRes.ok === true && tailRsRes.value.records === 3, true, `${tag}: resealSnapshot waits in state.tail and reseals committed rev 3`);
+    vault.lock(sTail.sessionId);
 
     // Stale persisted row: readPersisted returns CONFLICT without locking; assertFresh returns CONFLICT AND locks!
     const savedRow2 = structuredClone(mem.rows.get(s.profileId));
@@ -2161,6 +2335,7 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, PASS_A, undefined, 'bad')).error.code, 'INVALID_INPUT', `${tag}: verifyBackup bad assertCurrent -> INVALID_INPUT`);
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, '')).error.code, 'INVALID_INPUT', `${tag}: verifyBackup empty pass -> INVALID_INPUT`);
     assert.equal((await vault.verifyBackup(s2.sessionId, 'not-bytes', PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup non-Uint8Array -> INVALID_INPUT`);
+    assert.equal((await vault.verifyBackup(s2.sessionId, new Uint16Array(4), PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup non-Uint8Array TypedArray (Uint16Array) -> INVALID_INPUT`);
     const overMaxVb = await vault.verifyBackup(s2.sessionId, new Uint8Array(MAX_BACKUP_BYTES + 1), PASS_A, preAbOps.signal);
     assert.equal(overMaxVb.error.code === 'LIMIT_EXCEEDED' && overMaxVb.error.retryable === false, true, `${tag}: verifyBackup > MAX_BACKUP_BYTES precedes pre-aborted signal -> non-retryable LIMIT_EXCEEDED`);
 
@@ -2179,7 +2354,7 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     const vbTrapped = await vault.verifyBackup(s2.sessionId, backup2, PASS_A, trappedVbSig);
     assert.equal(vbTrapped.ok && vbOwnTraps === 0, true, `${tag}: verifyBackup bypasses own AbortSignal traps & releases slot`);
 
-    // Bad checksum -> INVALID_INPUT; wrong passphrase -> AUTHENTICATION_FAILED; assertCurrent throw -> CANCELLED; different envelope -> CONFLICT!
+    // Bad checksum -> INVALID_INPUT; wrong passphrase -> AUTHENTICATION_FAILED; assertCurrent throw -> CANCELLED; assertCurrent lock without throwing -> LOCKED (0 digest/KDF)!
     const parsedB2 = parseBackupBytes(backup2);
     const badCk2 = encodeBackup({
       format: 'p2p-offramp-backup',
@@ -2190,6 +2365,16 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     assert.equal((await vault.verifyBackup(s2.sessionId, badCk2, PASS_A)).error.code, 'INVALID_INPUT', `${tag}: verifyBackup checksum mismatch -> INVALID_INPUT`);
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, PASS_B)).error.code, 'AUTHENTICATION_FAILED', `${tag}: verifyBackup wrong passphrase -> AUTHENTICATION_FAILED`);
     assert.equal((await vault.verifyBackup(s2.sessionId, backup2, PASS_A, undefined, () => { throw new Error('vb-stale'); })).error.code, 'CANCELLED', `${tag}: verifyBackup assertCurrent throw -> CANCELLED`);
+
+    const sVbAssertLock = (await vault.unlock(s.profileId, PASS_A)).value;
+    const digBeforeVbAL = fp.stats.digestCalls;
+    const kdfBeforeVbAL = fp.stats.deriveKeyCalls;
+    assert.equal(
+      (await vault.verifyBackup(sVbAssertLock.sessionId, backup2, PASS_A, undefined, () => { vault.lock(sVbAssertLock.sessionId); })).error.code,
+      'LOCKED',
+      `${tag}: verifyBackup lock inside assertCurrent -> LOCKED via trailing #guard`,
+    );
+    assert.equal(fp.stats.digestCalls === digBeforeVbAL && fp.stats.deriveKeyCalls === kdfBeforeVbAL, true, `${tag}: verifyBackup lock inside assertCurrent made 0 digest/KDF calls`);
 
     // Decrypted backup snapshot mismatch against state.snapshot -> AUTHENTICATION_FAILED!
     let vbDecMismatch = 0;
@@ -2222,10 +2407,17 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     mem.hooks.onGet = null;
     assert.equal(fp.stats.deriveKeyCalls === kdfBeforeVb1 && (await vault.list(sVbStale1.sessionId)).error.code === 'LOCKED', true, `${tag}: verifyBackup 1st stale row skipped KDF and locked session`);
 
-    // Happy verifyBackup + defensive byte copy (mutating caller buffer after start doesn't affect receipt)!
+    // Happy verifyBackup + defensive byte copy (mutating caller buffer after start doesn't affect receipt) + backupBytes zeroized in finally!
     const mutableCopy = new Uint8Array(backup2);
     const vbIn = deferred();
     const vbHold = deferred();
+    let vbDigestStep = 0;
+    let capturedVbBytes = null;
+    fp.hooks.onDigest = async (alg, data) => {
+      vbDigestStep++;
+      if (vbDigestStep === 2 && data instanceof Uint8Array) capturedVbBytes = data;
+      return webcrypto.subtle.digest(alg, data);
+    };
     mem.hooks.onGet = async pid => {
       vbIn.resolve();
       await vbHold.promise;
@@ -2237,12 +2429,18 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     mem.hooks.onGet = null;
     vbHold.resolve();
     const vbReceipt = (await pVb).value;
+    fp.hooks.onDigest = null;
     assert.equal(
       Object.isFrozen(vbReceipt) && vbReceipt.profileId === s.profileId && vbReceipt.revision === 2 &&
         vbReceipt.scope === 'complete-profile-v1' && vbReceipt.envelopeSha256 === parsedB2.checksum &&
         /^[0-9a-f]{64}$/.test(vbReceipt.backupSha256),
       true,
       `${tag}: verifyBackup returns frozen BackupVerificationReceipt using defensive byte copy`,
+    );
+    assert.equal(
+      capturedVbBytes !== null && capturedVbBytes.byteLength === backup2.byteLength && capturedVbBytes.every(b => b === 0),
+      true,
+      `${tag}: verifyBackup zeroes internal backupBytes buffer in finally`,
     );
 
     // Stale store row on 2nd get (L447-448, after KDF!) -> CONFLICT & locks session!
@@ -2363,6 +2561,40 @@ test('PBT: EncryptedVaultService commit, mutationCopies, readPersisted, assertFr
     assert.equal((await vault.resealSnapshot(s3.sessionId, env3.keyId, 2, idFn, PASS_B)).error.code, 'ALREADY_EXISTS', `${tag}: resealSnapshot keyId collision -> ALREADY_EXISTS`);
     fp.hooks.onRandom = null;
     assert.equal(fp.stats.deriveKeyCalls === kdfBeforeRsColl && mem.calls.addWithSource === addWsBeforeRsColl, true, `${tag}: resealSnapshot ID collisions skipped KDF & addWithSource`);
+
+    // Staged aborts in resealSnapshot: 1st KDF (skips 2nd verify KDF) & 2nd decrypt with altered snapshot (CANCELLED before AUTHENTICATION_FAILED)!
+    const abRsKdf1 = new AbortController();
+    const kdfBeforeRsAb1 = fp.stats.deriveKeyCalls;
+    fp.hooks.onDeriveKey = async () => {
+      abRsKdf1.abort();
+      return undefined;
+    };
+    try {
+      assert.equal((await vault.resealSnapshot(s3.sessionId, env3.keyId, 2, idFn, PASS_B, abRsKdf1.signal)).error.code, 'CANCELLED', `${tag}: resealSnapshot abort in 1st KDF -> CANCELLED`);
+    } finally {
+      fp.hooks.onDeriveKey = null;
+    }
+    assert.equal(fp.stats.deriveKeyCalls - kdfBeforeRsAb1, 1, `${tag}: resealSnapshot guard after createEnvelope skipped verification KDF`);
+
+    const abRsDec2 = new AbortController();
+    const addWsBeforeRsAb2 = mem.calls.addWithSource;
+    let rsDecAbStage = 0;
+    fp.hooks.onDecrypt = async (_alg, _k, _d, orig) => {
+      rsDecAbStage++;
+      if (rsDecAbStage === 2) {
+        abRsDec2.abort();
+        const realPlain = new Uint8Array(await orig());
+        const realSnap = decodeSnapshot(realPlain);
+        return encodeSnapshot({ ...realSnap, records: [] }).buffer;
+      }
+      return orig();
+    };
+    try {
+      assert.equal((await vault.resealSnapshot(s3.sessionId, env3.keyId, 2, idFn, PASS_B, abRsDec2.signal)).error.code, 'CANCELLED', `${tag}: resealSnapshot abort in 2nd decrypt -> CANCELLED before AUTHENTICATION_FAILED`);
+    } finally {
+      fp.hooks.onDecrypt = null;
+    }
+    assert.equal(mem.calls.addWithSource, addWsBeforeRsAb2, `${tag}: resealSnapshot abort in 2nd decrypt made 0 addWithSource calls`);
 
     // Post-seal destination self-verify mismatch in resealSnapshot -> AUTHENTICATION_FAILED with 0 addWithSource calls!
     let rsDecMismatch = 0;
