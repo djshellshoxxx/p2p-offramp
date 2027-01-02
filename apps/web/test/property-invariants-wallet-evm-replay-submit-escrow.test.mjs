@@ -97,6 +97,25 @@ function deferred() {
   return { promise, resolve };
 }
 
+function makeToctouProxy(target, prop, mutatedValue) {
+  let reads = 0;
+  const proxy = new Proxy(target, {
+    getOwnPropertyDescriptor(obj, key) {
+      const desc = Reflect.getOwnPropertyDescriptor(obj, key);
+      if (key === prop && desc && 'value' in desc) {
+        const val = reads++ === 0 ? desc.value : mutatedValue;
+        return { ...desc, value: val };
+      }
+      return desc;
+    },
+    get(obj, key, receiver) {
+      if (key === prop) return reads++ === 0 ? obj[key] : mutatedValue;
+      return Reflect.get(obj, key, receiver);
+    },
+  });
+  return { proxy, getReads: () => reads };
+}
+
 function wordHex(value) {
   return BigInt(value).toString(16).padStart(64, '0');
 }
@@ -348,6 +367,26 @@ test('PBT: evm-escrow.ts ABI pinning, tuple encoding & calldata builders', () =>
   expectEscrowError(() => buildTradeIdOf(hostileDomain, nativeTerms), 'INVALID_INPUT', `${tag}: hostile getter domain rejected`);
   assert.equal(getterHits, 0, `${tag}: hostile domain getter never invoked`);
 
+  // Stateful TOCTOU Proxy tests: validatedSnapshot reads terms & domain EXACTLY ONCE so mutated 2nd reads cannot diverge from tradeId!
+  const toctouTerms = makeToctouProxy(nativeTerms, 'amountBaseUnits', '999999999');
+  const fundToctouTerms = buildFundNative(domain, toctouTerms.proxy);
+  assert.equal(
+    fundToctouTerms.value === nativeTerms.amountBaseUnits &&
+      fundToctouTerms.tradeId === sets.native.expectedEvmTermsHash &&
+      toctouTerms.getReads() === 1,
+    true,
+    `${tag}: buildFundNative snapshots terms once preventing amountBaseUnits TOCTOU`,
+  );
+  const toctouDomain = makeToctouProxy(domain, 'verifyingContract', `0x${'cc'.repeat(20)}`);
+  const fundToctouDomain = buildFundNative(toctouDomain.proxy, nativeTerms);
+  assert.equal(
+    fundToctouDomain.to === ESCROW &&
+      fundToctouDomain.tradeId === sets.native.expectedEvmTermsHash &&
+      toctouDomain.getReads() === 1,
+    true,
+    `${tag}: buildFundNative snapshots domain once preventing verifyingContract TOCTOU`,
+  );
+
   // 4. Single-trade, withdraw, pendingWithdrawals, approveAmountFor, approve, setAccept, balanceOf!
   const tid = sets.native.expectedEvmTermsHash;
   const rel = buildRelease(ESCROW, tid);
@@ -545,6 +584,7 @@ test('PBT: evm-escrow.ts decodeEscrowLog, decodeTrade, tradeMatchesTerms, stateF
   const dirtyByte11 = `0x${'00'.repeat(11)}01${nativeTerms.seller.slice(2)}`;
   for (const [label, badLog] of [
     ['null-log', null],
+    ['undef-log', undefined],
     ['wrong-address', mkFunded(tid, caller)],
     ['non-string-address', { ...mkFunded(), address: 123 }],
     ['null-topics', { ...mkFunded(), topics: null }],
@@ -552,7 +592,7 @@ test('PBT: evm-escrow.ts decodeEscrowLog, decodeTrade, tradeMatchesTerms, stateF
     ['empty-topics', { ...mkFunded(), topics: [] }],
     ['five-topics', { ...mkFunded(), topics: [...mkFunded().topics, `0x${'00'.repeat(32)}`] }],
     ['short-topic', { ...mkFunded(), topics: [`0x${'00'.repeat(31)}`] }],
-    ['long-topic', { ...mkFunded(), topics: [`0x${'00'.repeat(33)}`] }],
+    ['long-topic1-valid-topic0', { ...mkFunded(), topics: [tHex(EVENT_SIGNATURES.Funded), `0x${tid}00`, `0x${addrWordHex(nativeTerms.seller)}`, `0x${addrWordHex(nativeTerms.buyer)}`] }],
     ['unknown-topic0', { ...mkFunded(), topics: [`0x${'ff'.repeat(32)}`] }],
     ['funded-3-topics', { ...mkFunded(), topics: mkFunded().topics.slice(0, 3) }],
     ['funded-2-words', { ...mkFunded(), data: `0x${'00'.repeat(64)}` }],
@@ -567,6 +607,7 @@ test('PBT: evm-escrow.ts decodeEscrowLog, decodeTrade, tradeMatchesTerms, stateF
     ['null-data', { ...mkWithdrawn(), data: null }],
     ['num-data', { ...mkWithdrawn(), data: 123 }],
     ['odd-hex-data', { ...mkWithdrawn(), data: '0x123' }],
+    ['odd-nibble-64b-plus-1', { ...mkWithdrawn(), data: `${mkWithdrawn().data}f` }],
     ['oversized-data', { ...mkWithdrawn(), data: `0x${'00'.repeat(65_537)}` }],
   ]) {
     expectEscrowError(() => decodeEscrowLog(ESCROW, badLog), 'INTEGRITY_FAILURE', `${tag}: decodeEscrowLog rejects ${label}`);
@@ -616,10 +657,15 @@ test('PBT: evm-escrow.ts decodeEscrowLog, decodeTrade, tradeMatchesTerms, stateF
   assert.equal(tradeMatchesTerms({ ...ercTrade, seller: nativeTerms.seller, buyer: nativeTerms.buyer, amount: nativeTerms.amountBaseUnits, deadline: nativeTerms.escrowExpirySeconds }, nativeTerms), false, `${tag}: tradeMatchesTerms detects non-zero token on native terms`);
   assert.throws(() => tradeMatchesTerms(ercTrade, { ...erc20Terms, amountBaseUnits: '0' }), err => err instanceof EvmTermsError, `${tag}: tradeMatchesTerms rejects invalid terms`);
 
-  // decodeTrade corruption matrix!
+  // decodeTrade corruption matrix (including unshadowed coercible object, non-hex 192 bytes, and missing 0x prefix)!
+  const emptyTradeWords = encodeTradeWords({});
+  const coercibleTradeObj = { toString: () => emptyTradeWords, length: emptyTradeWords.length, slice: n => emptyTradeWords.slice(n) };
   for (const [label, rawHex] of [
     ['null', null],
     ['number', 123],
+    ['coercible-object', coercibleTradeObj],
+    ['non-hex-192-bytes', `0x${'gg'.repeat(192)}`],
+    ['missing-0x-prefix', `ZZ${emptyTradeWords.slice(2)}`],
     ['5-words', `0x${'00'.repeat(160)}`],
     ['7-words', `0x${'00'.repeat(224)}`],
     ['state-4', encodeTradeWords({ seller: nativeTerms.seller, buyer: nativeTerms.buyer, amount: 1n, stateIndex: 4n })],
@@ -697,6 +743,7 @@ test('PBT: evm-escrow.ts decodeEscrowLog, decodeTrade, tradeMatchesTerms, stateF
   expectEscrowError(() => buildChainObservation(ESCROW, undefined), 'INVALID_INPUT', `${tag}: buildChainObservation undefined input`);
   expectEscrowError(() => buildChainObservation(ESCROW, 'bad'), 'INVALID_INPUT', `${tag}: buildChainObservation primitive input`);
   expectEscrowError(() => buildChainObservation(ESCROW, { binding: null, generation: 1, requestSequence: 1, getTradeReturn: fundedReturn, anchor, finality: 'pending', observedAt: 1 }), 'INVALID_INPUT', `${tag}: buildChainObservation null binding`);
+  expectEscrowError(() => buildChainObservation(ESCROW, { binding, generation: 1, requestSequence: 1, getTradeReturn: fundedReturn, anchor: null, finality: 'pending', observedAt: 1 }), 'INVALID_INPUT', `${tag}: buildChainObservation null anchor`);
   expectEscrowError(() => buildChainObservation(ESCROW, { binding: { ...binding, chain: 'solana' }, generation: 1, requestSequence: 1, getTradeReturn: fundedReturn, anchor, finality: 'pending', observedAt: 1 }), 'INVALID_INPUT', `${tag}: buildChainObservation non-evm chain`);
   expectEscrowError(() => buildChainObservation(ESCROW, { binding: { ...binding, tradeId: 'bad' }, generation: 1, requestSequence: 1, getTradeReturn: fundedReturn, anchor, finality: 'pending', observedAt: 1 }), 'INVALID_INPUT', `${tag}: buildChainObservation bad tradeId`);
   expectEscrowError(() => buildChainObservation(ESCROW, { binding, generation: 1, requestSequence: 1, getTradeReturn: fundedReturn, anchor: { height: '10', hash: `0x${'AB'.repeat(32)}` }, finality: 'pending', observedAt: 1 }), 'INVALID_INPUT', `${tag}: buildChainObservation uppercase anchor hash`);
@@ -756,6 +803,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
   for (const [label, opts] of [
     ['null', null],
     ['array', []],
+    ['primitive', 123],
   ]) {
     assert.throws(
       () => createEip1193ChainReader(opts),
@@ -821,7 +869,10 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
   );
 
   // 3. chainId, head, blockHashAt, transactionCount!
-  rpcImpl = async () => '0x7A69';
+  rpcImpl = async ({ method, params }) => {
+    assert.equal(method === 'eth_chainId' && Array.isArray(params) && params.length === 0, true, `${tag}: chainId invokes eth_chainId with empty params`);
+    return '0x7A69';
+  };
   assert.equal((await reader.chainId(liveSig)).value, '31337', `${tag}: chainId parses mixed-case hex`);
   rpcImpl = async () => '0x0';
   assert.equal((await reader.chainId(liveSig)).value, '0', `${tag}: chainId parses 0x0`);
@@ -865,7 +916,13 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
   Object.defineProperty(getterBlk, 'hash', { enumerable: true, get() { return blkHash10; } });
   const protoMutArrBlk = Object.setPrototypeOf(Object.assign([], { number: '0x1', hash: blkHash10 }), Object.prototype);
   const proxyGetProtoTrap = new Proxy({}, { getPrototypeOf() { throw new Error('proto-trap'); } });
-  const proxyDescTrap = new Proxy({ number: '0x1', hash: blkHash10 }, { getOwnPropertyDescriptor() { throw new Error('desc-trap'); } });
+  // Throw ONLY on prop === 'hash' so safeObject passes and ONLY field() catches it (kills SUB-031 unshadowed)!
+  const proxyFieldHashTrap = new Proxy({ number: '0x1', hash: blkHash10 }, {
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === 'hash') throw new Error('field-desc-trap');
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
   for (const [label, badBlk] of [
     ['array', []],
     ['proto-mutated-array', protoMutArrBlk],
@@ -873,7 +930,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     ['own-dunder-proto', protoOwnBlk],
     ['getter-hash', getterBlk],
     ['proxy-getPrototypeOf-throw', proxyGetProtoTrap],
-    ['proxy-getOwnPropDesc-throw', proxyDescTrap],
+    ['proxy-field-hash-throw', proxyFieldHashTrap],
     ['short-hash', { number: '0x1', hash: '0x1234' }],
   ]) {
     rpcImpl = async () => badBlk;
@@ -901,7 +958,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     assert.equal((await reader.blockHashAt(badNum, liveSig)).error.code, 'INVALID_INPUT', `${tag}: blockHashAt rejects ${String(badNum)}`);
   }
 
-  // transactionCount: latest/pending + input normalization + refusals!
+  // transactionCount: latest/pending + input normalization + coercible object refusal!
   rpcImpl = async ({ method, params }) => {
     assert.equal(method === 'eth_getTransactionCount' && params[0] === nativeTerms.seller && params[1] === 'pending', true, `${tag}: transactionCount normalizes address & tag`);
     return '0x5';
@@ -909,9 +966,11 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
   assert.equal((await reader.transactionCount(nativeTerms.seller.toUpperCase(), 'pending', liveSig)).value, '5', `${tag}: transactionCount returns decimal nonce`);
   assert.equal((await reader.transactionCount(nativeTerms.seller, 'finalized', liveSig)).error.code, 'INVALID_INPUT', `${tag}: transactionCount rejects finalized`);
   assert.equal((await reader.transactionCount('0x123', 'latest', liveSig)).error.code, 'INVALID_INPUT', `${tag}: transactionCount rejects invalid account`);
+  assert.equal((await reader.transactionCount({ length: 42, toLowerCase: () => ESCROW }, 'latest', liveSig)).error.code, 'INVALID_INPUT', `${tag}: transactionCount rejects coercible non-string address`);
 
-  // 4. transaction(): null, mined (with/without optionals & exact 65536-byte input), pending, corrupted optionals, oversized input & proxy trap!
+  // 4. transaction(): null, mined (method & normalized lowercase hash check + exact 65536-byte input), pending, corrupted optionals, coercible fields & proxy trap!
   assert.equal((await reader.transaction('0x123', liveSig)).error.code, 'INVALID_INPUT', `${tag}: transaction rejects invalid txHash`);
+  assert.equal((await reader.transaction({ length: 66, toLowerCase: () => txHash }, liveSig)).error.code, 'INVALID_INPUT', `${tag}: transaction rejects coercible non-string txHash`);
   rpcImpl = async () => null;
   assert.equal((await reader.transaction(txHash, liveSig)).value, null, `${tag}: transaction null -> null`);
 
@@ -926,7 +985,10 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     blockHash: blkHash10,
     transactionIndex: '0x3',
   };
-  rpcImpl = async () => baseTx;
+  rpcImpl = async ({ method, params }) => {
+    assert.equal(method === 'eth_getTransactionByHash' && params[0] === txHash, true, `${tag}: transaction sends eth_getTransactionByHash with lowercase wantedHash`);
+    return baseTx;
+  };
   const minedTx = (await reader.transaction(txHash.toUpperCase(), liveSig)).value;
   assert.equal(
     Object.isFrozen(minedTx) && minedTx.hash === txHash && minedTx.from === nativeTerms.seller && minedTx.to === ESCROW &&
@@ -962,6 +1024,8 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
   });
   for (const [label, badTx] of [
     ['wrong-hash', { ...baseTx, hash: blkHash11 }],
+    ['coercible-from', { ...baseTx, from: { length: 42, toLowerCase: () => ESCROW } }],
+    ['coercible-input', { ...baseTx, input: { length: 4, toLowerCase: () => '0xaa' } }],
     ['pending-nonnull-blockHash', { ...baseTx, blockNumber: null, blockHash: blkHash10, transactionIndex: null }],
     ['pending-nonnull-txIndex', { ...baseTx, blockNumber: null, blockHash: null, transactionIndex: '0x0' }],
     ['mined-null-blockHash', { ...baseTx, blockHash: null }],
@@ -975,7 +1039,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     assert.equal((await reader.transaction(txHash, liveSig)).error.code, 'INTEGRITY_FAILURE', `${tag}: transaction rejects ${label}`);
   }
 
-  // 5. receipt(): null, success/reverted, non-null uppercase to, blockHash verification, corrupted shapes!
+  // 5. receipt(): null, success/reverted, method & lowercase hash check, non-null uppercase to, blockHash verification, corrupted shapes!
   assert.equal((await reader.receipt('0x123', liveSig)).error.code, 'INVALID_INPUT', `${tag}: receipt rejects invalid txHash`);
   rpcImpl = async () => null;
   assert.equal((await reader.receipt(txHash, liveSig)).value, null, `${tag}: receipt null -> null`);
@@ -988,8 +1052,11 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     from: nativeTerms.seller,
     to: null,
   };
-  rpcImpl = async () => baseRcpt;
-  const rcptOk = (await reader.receipt(txHash, liveSig)).value;
+  rpcImpl = async ({ method, params }) => {
+    assert.equal(method === 'eth_getTransactionReceipt' && params[0] === txHash, true, `${tag}: receipt sends eth_getTransactionReceipt with lowercase wantedHash`);
+    return baseRcpt;
+  };
+  const rcptOk = (await reader.receipt(txHash.toUpperCase(), liveSig)).value;
   assert.equal(
     Object.isFrozen(rcptOk) && rcptOk.status === 'success' && rcptOk.transactionHash === txHash &&
       rcptOk.blockNumber === '16' && rcptOk.blockHash === blkHash10 && rcptOk.transactionIndex === '1' &&
@@ -1014,7 +1081,8 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     assert.equal((await reader.receipt(txHash, liveSig)).error.code, 'INTEGRITY_FAILURE', `${tag}: receipt rejects ${label}`);
   }
 
-  // 6. escrowState(): anchored read, frozen EIP-1898 params on eth_call & eth_getCode, pre-deploy vs deployed, unshadowed mismatch & reorg!
+  // 6. escrowState(): anchored read, exact eth_call to/data + frozen EIP-1898 params on eth_call & eth_getCode, pre-deploy vs deployed, unshadowed mismatch & reorg!
+  const expectedGetTradeCall = buildGetTrade(ESCROW, tid);
   const fundedReturn = encodeTradeWords({
     seller: nativeTerms.seller,
     buyer: nativeTerms.buyer,
@@ -1031,6 +1099,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
       return { number: '0x10', hash: blkHash10 };
     }
     if (method === 'eth_call') {
+      assert.equal(params[0].to === ESCROW && params[0].data === expectedGetTradeCall.data, true, `${tag}: escrowState eth_call targets exact escrow & getTrade calldata`);
       assert.equal(Object.isFrozen(params[1]), true, `${tag}: escrowState eth_call EIP-1898 anchor is frozen`);
       assert.deepEqual(params[1], { blockHash: blkHash10, requireCanonical: true }, `${tag}: escrowState pins eth_call to EIP-1898 canonical blockHash`);
       return fundedReturn;
@@ -1139,7 +1208,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
     );
   }
 
-  // 7. escrowObservation(): happy path (exact ['latest', '0x10'] tags), default system-clock reader, 0-RPC non-evm refusal, null & reorg!
+  // 7. escrowObservation(): happy path (exact ['latest', '0x10'] tags + exact eth_call to/data), default system-clock reader, 0-RPC non-evm refusal, null & reorg!
   const reconcile = { signal: liveSig, generation: 3, requestSequence: 7 };
   const obsBlockTags = [];
   rpcImpl = async ({ method, params }) => {
@@ -1149,6 +1218,7 @@ test('PBT: evm-submit.ts createEip1193ChainReader & escrowCallFor hostile-provid
       return { number: '0x10', hash: blkHash10 };
     }
     if (method === 'eth_call') {
+      assert.equal(params[0].to === ESCROW && params[0].data === expectedGetTradeCall.data, true, `${tag}: escrowObservation eth_call targets exact escrow & getTrade calldata`);
       assert.equal(Object.isFrozen(params[1]), true, `${tag}: escrowObservation eth_call anchor is frozen`);
       assert.deepEqual(params[1], { blockHash: blkHash10, requireCanonical: true }, `${tag}: escrowObservation pins eth_call to head hash`);
       return fundedReturn;
@@ -1300,10 +1370,23 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
     const lErr = new CandidatePeerReplayLedger(commitErrVault, fakeSess);
     try {
       const r = await lErr.status('a'.repeat(64), '100');
-      assert.equal(r.ok === false && r.error.code === expectedCode, true, `${tag}: vault error ${vaultCode} maps to CoreErrorCode ${expectedCode}`);
+      assert.equal(r.ok === false && r.error.code === expectedCode && r.error.retryable === false, true, `${tag}: vault error ${vaultCode} maps to non-retryable CoreErrorCode ${expectedCode}`);
     } finally {
       lErr.dispose();
     }
+  }
+  // Unexpected non-Result throw from vault.read() maps to non-retryable UNAVAILABLE (kills REP-R2-20)!
+  const throwingReadVault = {
+    captureSession: () => ({ ok: true, value: { current: () => fakeSess, dispose() {} } }),
+    read: async () => { throw new Error('unexpected-io'); },
+    commit: async () => ({ ok: true, value: 0 }),
+  };
+  const lThrow = new CandidatePeerReplayLedger(throwingReadVault, fakeSess);
+  try {
+    const rThrow = await lThrow.status('a'.repeat(64), '100');
+    assert.equal(rThrow.ok === false && rThrow.error.code === 'UNAVAILABLE' && rThrow.error.retryable === false, true, `${tag}: unexpected vault.read throw maps to non-retryable UNAVAILABLE`);
+  } finally {
+    lThrow.dispose();
   }
 
   // 3. Real admitEoa with signed EIP-712 vectors, snapshots, duplicates, reciprocal keys, conflicts, #busy overlap & guards!
@@ -1346,6 +1429,10 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
     vault = new EncryptedVaultService(mem.store, fp, { lifecycle: false });
     const sess = (await vault.create(PASS)).value;
     ledger = new CandidatePeerReplayLedger(vault, sess);
+
+    // Empty vault (record === null) starts with retiredThroughSeconds === 0n (so deadline '1' is NOT retired) & freshness === 'local-history' (kills REP-R2-07)!
+    const stEmpty1 = (await ledger.status('a'.repeat(64), '0', '1')).value;
+    assert.equal(stEmpty1.retired === false && stEmpty1.tombstoned === false && stEmpty1.freshness === 'local-history', true, `${tag}: empty vault starts with retiredThroughSeconds=0n & local-history freshness`);
 
     const sellerFx = mkFixture('seller');
     const buyerFx = mkFixture('buyer');
@@ -1539,7 +1626,7 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
     ledger2.dispose();
     assert.equal((await ledger2.status('1'.repeat(64), '100')).error.code, 'LOCKED', `${tag}: disposed ledger returns LOCKED`);
 
-    // 4. v1 -> v2 upgrade, legacy tombstone preservation, pre-seeded account conflict, admitEoa 48->49/64 cap & retirement, & decode corruption matrix!
+    // 4. v1 -> v2 upgrade, TOCTOU snapshots, legacy tombstone preservation, pre-seeded account conflict, admitEoa 48->49/64 cap & retirement, & decode corruption matrix!
     const v1ValidJson = {
       format: PEER_REPLAY_FORMAT,
       entries: [
@@ -1566,6 +1653,34 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
       payload: encodeBase64url(ENC.encode(JSON.stringify(obj))),
       ...overrides,
     });
+
+    // Stateful TOCTOU Proxy tests on admitEoa context, terms & proof.binding (kills REP-124, REP-125, REP-R2-21 unshadowed)!
+    const toctouCtx = makeToctouProxy(sellerFx.context, 'nowSeconds', 'not-a-decimal');
+    const toctouEoaTerms = makeToctouProxy(sellerFx.terms, 'acceptBeforeSeconds', '9999999999');
+    const toctouBinding = makeToctouProxy(sellerFx.proof.binding, 'notAfterSeconds', '9999999999');
+    const lToctou = new CandidatePeerReplayLedger(makeRecordStub(null), fakeSess);
+    try {
+      const rToctou = await lToctou.admitEoa(
+        REAL_REGISTRY,
+        sellerFx.domain,
+        toctouEoaTerms.proxy,
+        toctouCtx.proxy,
+        { ...sellerFx.proof, binding: toctouBinding.proxy },
+      );
+      assert.equal(rToctou.ok === true && rToctou.value.status === 'recorded', true, `${tag}: admitEoa succeeds with single-read TOCTOU proxies`);
+      const toctouDoc = JSON.parse(DEC.decode(decodeBase64url(writtenRecord.payload, 1, 131_072)));
+      assert.equal(
+        toctouCtx.getReads() === 1 &&
+          toctouEoaTerms.getReads() === 1 &&
+          toctouBinding.getReads() === 1 &&
+          toctouDoc.entries[0].acceptBeforeSeconds === sellerFx.terms.acceptBeforeSeconds &&
+          toctouDoc.entries[0].seller.notAfterSeconds === sellerFx.proof.binding.notAfterSeconds,
+        true,
+        `${tag}: admitEoa snapshots context, terms & binding exactly once preventing forged persisted values`,
+      );
+    } finally {
+      lToctou.dispose();
+    }
 
     // v1 decodes cleanly, upgrades to v2 sorted canonically, AND legacy tombstone preserves existing bindings!
     const lV1 = new CandidatePeerReplayLedger(makeRecordStub(mkRec(v1ValidJson, 1)), fakeSess);
@@ -1598,6 +1713,25 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
       buyer: null,
       ...overrides,
     });
+
+    // Legacy tombstoned entry with non-null closesAtSeconds <= now MUST NOT trigger spurious compaction write (kills REP-R2-10)!
+    const legacyTombScopedRec = mkRec(v2Base([{
+      termsHash: 'a'.repeat(64),
+      acceptBeforeSeconds: null,
+      ad: '1'.repeat(64),
+      peer: keyOf(2),
+      closesAtSeconds: '100',
+      tombstoned: true,
+      seller: null,
+      buyer: null,
+    }]));
+    const lLegNoWrite = new CandidatePeerReplayLedger(makeRecordStub(legacyTombScopedRec), fakeSess);
+    try {
+      const rLegNoWrite = await lLegNoWrite.status('a'.repeat(64), '200');
+      assert.equal(rLegNoWrite.ok === true && rLegNoWrite.value.tombstoned === true && writtenRecord === null, true, `${tag}: already-tombstoned entry skips compaction & writes 0 records`);
+    } finally {
+      lLegNoWrite.dispose();
+    }
 
     // Pre-seeded same.account mismatch (REP-060) & record() same-account opposite-role conflict (REP-087)!
     const diffAcctRec = mkRec(v2Base([v2Entry(sellerFx.proof.binding.termsHash, {
@@ -1654,7 +1788,7 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
       lAdmitRetire.dispose();
     }
 
-    // Complete decode corruption matrix (including 131073-byte cap, unshadowed non-bool tombstoned, half-reciprocity, buyer compact tombstone, uppercase hex & numeric retiredThrough)!
+    // Complete decode corruption matrix (including 131073-byte cap, unshadowed non-bool tombstoned, half-reciprocity, buyer compact tombstone, array-ad-hex, uppercase hex & numeric retiredThrough)!
     const overLiveV2 = Array.from({ length: MAX_PEER_REPLAY_TERMS + 1 }, (_, i) => ({
       termsHash: i.toString(16).padStart(64, '0'),
       acceptBeforeSeconds: null,
@@ -1711,6 +1845,7 @@ test('PBT: CandidatePeerReplayLedger constants, admitEoa, decode corruption, v1-
       ['numeric-retiredThrough', mkRec(v2Base([], 0)), 'INTEGRITY_FAILURE'],
       ['over-u64-retiredThrough', mkRec(v2Base([], (U64_MAX + 1n).toString())), 'INTEGRITY_FAILURE'],
       ['bad-ad-hex', mkRec(v2Base([v2Entry('a'.repeat(64), { ad: 'Z'.repeat(64) })])), 'INTEGRITY_FAILURE'],
+      ['array-ad-hex', mkRec(v2Base([v2Entry('a'.repeat(64), { ad: ['1'.repeat(64)] })])), 'INTEGRITY_FAILURE'],
       ['uppercase-ad-hex', mkRec(v2Base([v2Entry('a'.repeat(64), { ad: 'A'.repeat(64) })])), 'INTEGRITY_FAILURE'],
       ['uppercase-peer-hex', mkRec(v2Base([v2Entry('a'.repeat(64), { peer: 'A'.repeat(64) })])), 'INTEGRITY_FAILURE'],
       ['over-live-64', mkRec(v2Base(overLiveV2)), 'INTEGRITY_FAILURE'],
@@ -1813,6 +1948,7 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
     assert.equal((await ledger.admitVerified({ ...ev1 }, sc1)).error.code, 'INVALID_INPUT', `${tag}: forged look-alike evidence rejected`);
     for (const [label, badSc] of [
       ['empty-ad', { ...sc1, ad: '' }],
+      ['array-ad', { ...sc1, ad: ['ad-1'] }],
       ['over-256-ad', { ...sc1, ad: 'a'.repeat(257) }],
       ['bad-peer-hex', { ...sc1, peer: 'Z'.repeat(64) }],
       ['unrelated-peer', { ...sc1, peer: keyOf(99) }],
@@ -1825,7 +1961,13 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
     }
     // Own-statement perspective (scope.peer === counterpartyMessagingKey) AND received perspective (scope.peer === ownMessagingKey)!
     const admOwn = await ledger.admitVerified(ev1, sc1);
-    assert.equal(admOwn.ok && Object.isFrozen(admOwn.value) && admOwn.value.status === 'recorded' && admOwn.value.freshness === 'local-history', true, `${tag}: admitVerified records own perspective`);
+    assert.equal(
+      admOwn.ok && Object.isFrozen(admOwn.value) && admOwn.value.status === 'recorded' &&
+        admOwn.value.role === 'seller' && admOwn.value.termsHash === ev1.termsHash &&
+        admOwn.value.freshness === 'local-history',
+      true,
+      `${tag}: admitVerified records own perspective with exact role, termsHash & freshness`,
+    );
     assert.equal((await ledger.admitVerified(ev1, sc1)).value.status, 'duplicate', `${tag}: admitVerified exact duplicate`);
 
     const evRecv = await mintEvidence({ nonce: 2, signer: keyOf(3), counterparty: KEY_SELF });
@@ -1936,17 +2078,25 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
       ledger2 = new CandidatePeerReplayLedger(vault2, s2);
       lease2 = vault2.captureSession(s2, () => {}).value;
 
-      // Bilateral scoped entry tombstoning MUST clear entry.buyer = null so subsequent reads decode cleanly (kills REP-032)!
+      // Bilateral scoped entry tombstoning MUST clear entry.buyer = null so subsequent reads decode cleanly (kills REP-032) AND buyer role/termsHash exact (kills REP-R2-23)!
       const evBilatS = await mintEvidence({ nonce: 499, role: 'seller', signer: KEY_SELF, counterparty: keyOf(59), acceptBefore: ACCEPT_BEFORE });
       const evBilatB = await mintEvidence({ nonce: 499, role: 'buyer', signer: keyOf(59), counterparty: KEY_SELF, acceptBefore: ACCEPT_BEFORE });
-      assert.equal((await ledger2.admitVerified(evBilatS, mkScope(keyOf(59), { closesAt: NOW + 500 }))).value.status, 'recorded', `${tag}: admit bilateral seller`);
-      assert.equal((await ledger2.admitVerified(evBilatB, mkScope(keyOf(59), { closesAt: NOW + 500 }))).value.status, 'recorded', `${tag}: admit bilateral buyer`);
+      const admBilatS = await ledger2.admitVerified(evBilatS, mkScope(keyOf(59), { closesAt: NOW + 500 }));
+      const admBilatB = await ledger2.admitVerified(evBilatB, mkScope(keyOf(59), { closesAt: NOW + 500 }));
+      assert.equal(
+        admBilatS.value.status === 'recorded' && admBilatS.value.role === 'seller' && admBilatS.value.termsHash === evBilatS.termsHash &&
+          admBilatB.value.status === 'recorded' && admBilatB.value.role === 'buyer' && admBilatB.value.termsHash === evBilatB.termsHash,
+        true,
+        `${tag}: bilateral seller & buyer admitVerified return exact role & termsHash`,
+      );
       assert.equal((await ledger2.tombstoneScoped(evBilatS.termsHash, mkScope(keyOf(59), { closesAt: NOW + 500 }))).ok, true, `${tag}: tombstone bilateral scoped entry succeeds`);
       const stBilatAfter = await ledger2.status(evBilatS.termsHash, String(NOW), String(ACCEPT_BEFORE));
       assert.equal(
-        stBilatAfter.ok === true && stBilatAfter.value.tombstoned === true && stBilatAfter.value.seller === false && stBilatAfter.value.buyer === false,
+        stBilatAfter.ok === true && stBilatAfter.value.tombstoned === true &&
+          stBilatAfter.value.seller === false && stBilatAfter.value.buyer === false &&
+          stBilatAfter.value.freshness === 'local-history',
         true,
-        `${tag}: compacted bilateral tombstone clears both seller & buyer and decodes cleanly`,
+        `${tag}: compacted bilateral tombstone clears both seller & buyer and reports local-history freshness`,
       );
 
       // Entry A (never accepted, buyer === null) closes at NOW + 500; Entry B (accepted with buyer) also closes at NOW + 500!
@@ -1960,7 +2110,7 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
 
       // At now = NOW + 499 (closesAt - 1): unaccepted MUST stay live (kills REP-067)!
       const stBeforeClose = (await ledger2.status(evUnacc.termsHash, String(NOW + 499), String(ACCEPT_BEFORE))).value;
-      assert.equal(stBeforeClose.tombstoned === false && stBeforeClose.seller === true, true, `${tag}: unaccepted entry stays live at closesAt - 1`);
+      assert.equal(stBeforeClose.tombstoned === false && stBeforeClose.seller === true && stBeforeClose.freshness === 'local-history', true, `${tag}: unaccepted entry stays live at closesAt - 1`);
 
       // At now = NOW + 500: unaccepted compacts to tombstone AND persists via CAS (kills REP-068); accepted stays live!
       const casBeforeCompact = mem2.calls.cas;
@@ -1970,7 +2120,7 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
       const stAccClosed = (await ledger2.status(evAccSeller.termsHash, String(NOW + 500), String(ACCEPT_BEFORE))).value;
       assert.equal(
         Object.isFrozen(stUnaccClosed) && stUnaccClosed.tombstoned === true && stUnaccClosed.retired === false &&
-          stUnaccClosed.seller === false && stUnaccClosed.buyer === false &&
+          stUnaccClosed.seller === false && stUnaccClosed.buyer === false && stUnaccClosed.freshness === 'local-history' &&
           stUnaccAfterRollback.tombstoned === true && stUnaccAfterRollback.seller === false &&
           stAccClosed.tombstoned === false && stAccClosed.seller === true && stAccClosed.buyer === true,
         true,
@@ -2001,13 +2151,13 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
       // High-water mark MUST remain deadlineHi (monotonic despite evLo visited after evHi) AND MUST NOT jump to now (deadlineHi + 300)!
       const sweepNow = deadlineHi + PEER_REPLAY_RETIRE_SKEW_SECONDS;
       const stAtSkew = (await ledger2.status(evHi.termsHash, String(sweepNow), String(deadlineHi))).value;
-      assert.equal(stAtSkew.retired === true && stAtSkew.tombstoned === true && stAtSkew.seller === false && stAtSkew.buyer === false, true, `${tag}: sweep retires all expired entries & raises high-water mark to max retired deadline`);
+      assert.equal(stAtSkew.retired === true && stAtSkew.tombstoned === true && stAtSkew.seller === false && stAtSkew.buyer === false && stAtSkew.freshness === 'local-history', true, `${tag}: sweep retires all expired entries & raises high-water mark to max retired deadline`);
 
       // Clock rollback (now = NOW): evHi (deadlineHi) MUST stay retired (proves monotonic max, kills REP-071)!
       const stNoDeadline = (await ledger2.status(evHi.termsHash, String(NOW))).value;
       assert.equal(stNoDeadline.retired === false && stNoDeadline.tombstoned === false, true, `${tag}: status without deadline reports retired=false`);
       const stRollbackHi = (await ledger2.status(evHi.termsHash, String(NOW), String(deadlineHi))).value;
-      assert.equal(stRollbackHi.retired === true && stRollbackHi.tombstoned === true, true, `${tag}: status at max retired deadline stays retired after clock rollback`);
+      assert.equal(stRollbackHi.retired === true && stRollbackHi.tombstoned === true && stRollbackHi.freshness === 'local-history', true, `${tag}: status at max retired deadline stays retired after clock rollback`);
       assert.equal((await ledger2.admitVerified(evHi, mkScope(keyOf(62), { acceptBefore: deadlineHi, now: NOW, closesAt: deadlineHi }))).error.code, 'EXPIRED', `${tag}: admission at max retired deadline refused EXPIRED after clock rollback`);
 
       // Deadline strictly between retired deadlineHi and sweepNow (deadlineHi + 1) MUST NOT be retired (kills REP-072)!
@@ -2019,10 +2169,22 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
       // Retire evJustAbove cleanly so vault2 returns to 0 entries with retiredThroughSeconds = justAboveDeadline!
       assert.equal((await ledger2.status(evJustAbove.termsHash, String(justAboveDeadline + PEER_REPLAY_RETIRE_SKEW_SECONDS), String(justAboveDeadline))).value.retired, true, `${tag}: retire evJustAbove cleanly`);
 
-      // tombstoneScoped AND legacy tombstone() on existing entry at/below high-water mark make 0 CAS writes (kills REP-116)!
-      const casBeforeBelow = mem2.calls.cas;
-      assert.equal((await ledger2.tombstoneScoped('d'.repeat(64), mkScope(keyOf(61), { acceptBefore: ACCEPT_BEFORE, now: NOW }))).ok, true, `${tag}: tombstoneScoped below high-water mark ok`);
-      assert.equal(mem2.calls.cas, casBeforeBelow, `${tag}: tombstoneScoped below high-water mark makes 0 CAS writes`);
+      // Pure retirement sweep WITHOUT any prior compaction (only a bilateral entry where buyer !== null, so changed===false before removal!) MUST persist via CAS (kills REP-073)!
+      const pureDeadline = justAboveDeadline + 100;
+      const evPureS = await mintEvidence({ nonce: 701, role: 'seller', signer: KEY_SELF, counterparty: keyOf(66), acceptBefore: pureDeadline });
+      const evPureB = await mintEvidence({ nonce: 701, role: 'buyer', signer: keyOf(66), counterparty: KEY_SELF, acceptBefore: pureDeadline });
+      assert.equal((await ledger2.admitVerified(evPureS, mkScope(keyOf(66), { acceptBefore: pureDeadline, closesAt: NOW + 500 }))).value.status, 'recorded', `${tag}: admit pure-retirement bilateral seller`);
+      assert.equal((await ledger2.admitVerified(evPureB, mkScope(keyOf(66), { acceptBefore: pureDeadline, closesAt: NOW + 500 }))).value.status, 'recorded', `${tag}: admit pure-retirement bilateral buyer`);
+      const casBeforePureRetire = mem2.calls.cas;
+      const stPureRetired = (await ledger2.status(evPureS.termsHash, String(pureDeadline + PEER_REPLAY_RETIRE_SKEW_SECONDS), String(pureDeadline))).value;
+      assert.equal(stPureRetired.retired === true && mem2.calls.cas === casBeforePureRetire + 1, true, `${tag}: pure removal-only retirement (changed=false) returns true & persists via CAS`);
+      const stPureRollback = (await ledger2.status(evPureS.termsHash, String(NOW), String(pureDeadline))).value;
+      assert.equal(stPureRollback.retired === true && stPureRollback.tombstoned === true, true, `${tag}: pure removal-only retirement high-water mark persists across clock rollback`);
+
+      // tombstoneScoped AT EXACT high-water mark (acceptBefore === pureDeadline, kills REP-090!) AND legacy tombstone() on existing entry below mark make 0 CAS writes (kills REP-116)!
+      const casBeforeExactMark = mem2.calls.cas;
+      assert.equal((await ledger2.tombstoneScoped('d'.repeat(64), mkScope(keyOf(61), { acceptBefore: pureDeadline, now: NOW }))).ok, true, `${tag}: tombstoneScoped at exact high-water mark ok`);
+      assert.equal(mem2.calls.cas, casBeforeExactMark, `${tag}: tombstoneScoped at exact high-water mark makes 0 CAS writes`);
 
       const hBelowMark = 'c'.repeat(64);
       await appendV2Entries(vault2, lease2, [makeLiveFiller(990, keyOf(65), 'below-mark', ACCEPT_BEFORE)]);
@@ -2031,14 +2193,15 @@ test('PBT: CandidatePeerReplayLedger admitVerified, quotas, priority reserve, co
       const casBeforeLegacyBelow = mem2.calls.cas;
       assert.equal((await ledger2.tombstone(belowHash)).ok && mem2.calls.cas === casBeforeLegacyBelow, true, `${tag}: tombstone() on existing entry below high-water mark uses entry deadline -> 0 CAS writes`);
       // Retire that injected entry so vault2 is back to 0 entries!
-      assert.equal((await ledger2.status(hBelowMark, String(justAboveDeadline + PEER_REPLAY_RETIRE_SKEW_SECONDS))).ok, true, `${tag}: clear injected below-mark entry`);
+      assert.equal((await ledger2.status(hBelowMark, String(pureDeadline + PEER_REPLAY_RETIRE_SKEW_SECONDS))).ok, true, `${tag}: clear injected below-mark entry`);
 
-      // Invalid inputs to tombstone / tombstoneScoped / status (including unshadowed peer hex, uppercase hex, numeric decimal & U64_MAX ok)!
+      // Invalid inputs to tombstone / tombstoneScoped / status (including unshadowed peer hex, array peer, uppercase hex, numeric decimal & U64_MAX ok)!
       assert.equal((await ledger2.tombstone('bad')).error.code, 'INVALID_INPUT', `${tag}: tombstone rejects bad hash`);
       assert.equal((await ledger2.tombstoneScoped('bad', mkScope(keyOf(61)))).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects bad hash`);
       assert.equal((await ledger2.tombstoneScoped('e'.repeat(64), null)).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects null scope`);
       assert.equal((await ledger2.tombstoneScoped('e'.repeat(64), { ...mkScope(keyOf(61)), peer: 'Z'.repeat(64) })).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects non-hex peer`);
       assert.equal((await ledger2.tombstoneScoped('e'.repeat(64), { ...mkScope(keyOf(61)), peer: 'A'.repeat(64) })).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects uppercase hex peer`);
+      assert.equal((await ledger2.tombstoneScoped('e'.repeat(64), { ...mkScope(keyOf(61)), peer: [keyOf(61)] })).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects array-coerced peer`);
       assert.equal((await ledger2.tombstoneScoped('e'.repeat(64), { ...mkScope(keyOf(61)), closesAtSeconds: NOW + 1800 })).error.code, 'INVALID_INPUT', `${tag}: tombstoneScoped rejects numeric closesAtSeconds`);
       assert.equal((await ledger2.status('bad', String(NOW))).error.code, 'INVALID_INPUT', `${tag}: status rejects bad hash`);
       assert.equal((await ledger2.status('e'.repeat(64), '01')).error.code, 'INVALID_INPUT', `${tag}: status rejects bad nowSeconds`);
