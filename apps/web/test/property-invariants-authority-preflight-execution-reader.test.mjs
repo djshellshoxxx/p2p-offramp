@@ -382,6 +382,7 @@ test('PBT: TradeAuthority G08 source separation, contradiction matrix, freshness
       assert.equal((await t0).error.code, 'CANCELLED', `${tag}: t0 settles CANCELLED`);
       assert.equal((await t1).error.code, 'CANCELLED', `${tag}: t1 settles CANCELLED`);
       assert.equal((await t2).error.code, 'CANCELLED', `${tag}: t2 settles CANCELLED`);
+      assert.equal(a.readView(10_000).chainHealth, 'loading', `${tag}: superseded cancellations never clobber loading to unavailable`);
 
       // 5th refresh refused LIMIT_EXCEEDED while all 4 underlying promises remain unsettled!
       const t4 = await a.refresh(binding);
@@ -407,6 +408,149 @@ test('PBT: TradeAuthority G08 source separation, contradiction matrix, freshness
       assert.equal(a.readView(10_000).chain.state, 'funded', `${tag}: late aborted readers never mutate chain state`);
     } finally {
       a.dispose();
+    }
+  }
+
+  // 5b. Unshadowed post-await isCurrent() race (A36), external mid-flight abort (A31), dispose mid-flight (A16),
+  //     rejection slot release (A35), reorged age & in-flight preservation (A64, A33), and direct invalidate resets (A21, A22, A23, A26)!
+  {
+    // A36: settled wins Promise.race in the SAME turn before invalidate() aborts controller!
+    const gRace = deferred();
+    const aRace = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: () => gRace.promise,
+    });
+    try {
+      const pRace = aRace.refresh(binding);
+      gRace.resolve({ ok: true, value: mkObs({ requestSequence: 1, state: 'released' }) });
+      assert.equal(aRace.invalidate(binding).ok, true, `${tag}: same-turn invalidate succeeds`);
+      const resRace = await pRace;
+      assert.equal(resRace.ok === false && resRace.error.code === 'CANCELLED', true, `${tag}: same-turn settled+invalidate fails CANCELLED via isCurrent()`);
+      assert.equal(aRace.readView(10_000).chain, null, `${tag}: stale same-turn observation never mutates view`);
+      assert.equal(aRace.readView(10_000).chainHealth, 'loading', `${tag}: direct invalidate with null chain preserves loading`);
+    } finally {
+      aRace.dispose();
+    }
+
+    // A31: external AbortController aborts mid-flight refresh!
+    const gExt = deferred();
+    let extSig = null;
+    const aExt = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: (_b, req) => { extSig = req.signal; return gExt.promise; },
+    });
+    try {
+      const ac = new AbortController();
+      const pExt = aExt.refresh(binding, ac.signal);
+      ac.abort();
+      assert.equal(extSig.aborted, true, `${tag}: external abort propagates to readValidated signal`);
+      assert.equal((await pExt).error.code, 'CANCELLED', `${tag}: mid-flight external abort settles CANCELLED`);
+      gExt.resolve({ ok: true, value: mkObs({ requestSequence: 1 }) });
+    } finally {
+      aExt.dispose();
+    }
+
+    // A16: dispose() mid-flight aborts pending readValidated signal!
+    const gDisp = deferred();
+    let dispSig = null;
+    const aDisp = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: (_b, req) => { dispSig = req.signal; return gDisp.promise; },
+    });
+    const pDisp = aDisp.refresh(binding);
+    aDisp.dispose();
+    assert.equal(dispSig.aborted, true, `${tag}: dispose aborts in-flight readValidated signal`);
+    assert.equal((await pDisp).error.code, 'CANCELLED', `${tag}: dispose mid-flight settles CANCELLED`);
+    gDisp.resolve({ ok: true, value: mkObs({ requestSequence: 1 }) });
+
+    // A35: rejected readValidated releases pending slot every time (exceeding MAX_PENDING_RECONCILIATIONS)!
+    let rejectCalls = 0;
+    const aRej = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: async () => { rejectCalls++; throw new Error('SECRET_TOKEN_XYZ'); },
+    });
+    try {
+      for (let i = 0; i < MAX_PENDING_RECONCILIATIONS + 2; i++) {
+        const r = await aRej.refresh(binding);
+        assert.equal(r.ok === false && r.error.code === 'UNAVAILABLE', true, `${tag} rej[${i}]: returns UNAVAILABLE`);
+      }
+      assert.equal(rejectCalls, MAX_PENDING_RECONCILIATIONS + 2, `${tag}: rejected promises free pending slots`);
+    } finally {
+      aRej.dispose();
+    }
+
+    // A64 & A33: conflicted authority preserves 'reorged' past DISPLAY_MAX_AGE_MS and while a refresh is in flight!
+    let cStep = 0;
+    const gInflightConflict = deferred();
+    const aConf = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: async (_b, req) => {
+        cStep++;
+        if (cStep === 1) return { ok: true, value: mkObs({ requestSequence: req.requestSequence, state: 'released', anchor: { height: '100', hash: h1 } }) };
+        if (cStep === 2) return { ok: true, value: mkObs({ requestSequence: req.requestSequence, state: 'refunded', anchor: { height: '101', hash: h2 } }) };
+        return gInflightConflict.promise;
+      },
+    });
+    try {
+      assert.equal((await aConf.refresh(binding)).ok, true, `${tag}: conflict setup step 1 ok`);
+      assert.equal((await aConf.refresh(binding)).error.code, 'INTEGRITY_FAILURE', `${tag}: conflict setup step 2 reorged`);
+      assert.equal(aConf.readView(10_000 + DISPLAY_MAX_AGE_MS + 5_000).chainHealth, 'reorged', `${tag}: reorged health never downgrades to stale past DISPLAY_MAX_AGE_MS`);
+      const pConfInflight = aConf.refresh(binding);
+      assert.equal(aConf.readView(10_000).chainHealth, 'reorged', `${tag}: in-flight refresh during conflict keeps chainHealth=reorged`);
+      gInflightConflict.resolve({ ok: true, value: mkObs({ requestSequence: 3, state: 'refunded', anchor: { height: '102', hash: h3 } }) });
+      assert.equal((await pConfInflight).ok, true, `${tag}: consistent forward read resolves in-flight conflict`);
+    } finally {
+      aConf.dispose();
+    }
+
+    // A21, A22, A23: explicit invalidate resets walletSequence=-1, clears seen, and resets latestIssued=0!
+    const observedSeqs = [];
+    const aReset = createTradeAuthority({
+      binding,
+      generation: 0,
+      walletGeneration: 0,
+      readValidated: async (_b, req) => {
+        observedSeqs.push(req.requestSequence);
+        return { ok: true, value: mkObs({ generation: req.generation, requestSequence: req.requestSequence }) };
+      },
+    });
+    try {
+      const reusedId = encodeBase64url(randBytes(rng, 32));
+      const freshId = encodeBase64url(randBytes(rng, 32));
+      assert.equal((await aReset.refresh(binding)).ok, true, `${tag}: reset test refresh 1 ok`);
+      assert.equal((await aReset.refresh(binding)).ok, true, `${tag}: reset test refresh 2 ok`);
+      assert.deepEqual(observedSeqs, [1, 2], `${tag}: requestSequence increments 1 -> 2`);
+      assert.equal(
+        aReset.dispatchLocal(mkEnv('wallet', 'wallet-invalidated', { walletGeneration: 1 }, { eventId: reusedId, generation: 0, sequence: 5 })),
+        'accepted',
+        `${tag}: initial wallet event at sequence 5 accepted`,
+      );
+      assert.equal(aReset.invalidate(binding).ok, true, `${tag}: explicit invalidate resets sequence, seen & latestIssued`);
+      assert.equal((await aReset.refresh(binding)).ok, true, `${tag}: post-invalidate refresh ok`);
+      assert.equal(observedSeqs.at(-1), 1, `${tag}: explicit invalidate resets requestSequence to 1`);
+      assert.equal(
+        aReset.dispatchLocal(mkEnv('wallet', 'wallet-invalidated', { walletGeneration: 2 }, { eventId: freshId, generation: aReset.currentGeneration, sequence: 0 })),
+        'accepted',
+        `${tag}: explicit invalidate resets walletSequence to -1 (accepts sequence=0)`,
+      );
+      assert.equal(aReset.invalidate(binding).ok, true, `${tag}: second explicit invalidate clears freshId from seen`);
+      assert.equal(
+        aReset.dispatchLocal(mkEnv('wallet', 'wallet-invalidated', { walletGeneration: 3 }, { eventId: freshId, generation: aReset.currentGeneration, sequence: 6 })),
+        'accepted',
+        `${tag}: explicit invalidate clears seen (reused freshId accepted in new generation)`,
+      );
+    } finally {
+      aReset.dispose();
     }
   }
 
@@ -438,6 +582,7 @@ test('PBT: TradeAuthority G08 source separation, contradiction matrix, freshness
       assert.equal(a.readView(10_000).walletGeneration, 1, `${tag}: wallet event updates walletGeneration to 1`);
       gate.resolve({ ok: true, value: mkObs({ requestSequence: 1 }) });
       assert.equal((await inflight).error.code, 'CANCELLED', `${tag}: aborted refresh settles CANCELLED`);
+      assert.equal(a.readView(10_000).chainHealth, 'loading', `${tag}: aborted refresh never clobbers health to unavailable`);
 
       // Duplicate eventId at current generation -> 'duplicate'!
       assert.equal(a.dispatchLocal(mkEnv('wallet', 'wallet-invalidated', { walletGeneration: 2 }, { eventId: id1, generation: 1, sequence: 2 })), 'duplicate', `${tag}: repeated eventId at current generation -> duplicate`);
@@ -597,8 +742,12 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
           if (bTag === 'latest') {
             return { number: hexQty(state.latestNumber), hash: state.latestHash, timestamp: hexQty(state.latestTimestamp) };
           }
-          if (bTag === hexQty(state.finNumber) && state.finNumber !== state.latestNumber) {
+          if (bTag === hexQty(state.finNumber)) {
             state.finTagCalls++;
+            if (state.finNumber === state.latestNumber && state.finTagCalls >= 3) {
+              if (state.latestRecheck !== null) return state.latestRecheck;
+              return { number: hexQty(state.latestNumber), hash: state.latestHash, timestamp: hexQty(state.latestTimestamp) };
+            }
             if (state.finTagCalls === 1 && state.finRecheck1 !== null) return state.finRecheck1;
             if (state.finTagCalls === 2 && state.finRecheck2 !== null) return state.finRecheck2;
             return { number: hexQty(state.finNumber), hash: state.finHash, timestamp: hexQty(state.finTimestamp) };
@@ -637,7 +786,7 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
       ...(overrides.readTimeoutMs !== undefined ? { readTimeoutMs: overrides.readTimeoutMs } : {}),
     };
     const created = createEvmPaymentPreflight(options);
-    return { created, state, calls, idCall, tradeCall, terms, binding, network, registry, options };
+    return { created, state, calls, idCall, tradeCall, terms, binding, registry };
   }
 
   // 1. Construction validation matrix (all fail-closed).
@@ -652,6 +801,49 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
       ['deploymentId-mismatch', { binding: { deploymentId: 'other-dep' } }, 'INVALID_INPUT'],
       ['tradeId-mismatch', { binding: { tradeId: randHex(rng, 32) } }, 'INVALID_INPUT'],
       ['unknown-network', { registry: { network: () => null, deployment: () => null } }, 'UNSUPPORTED_PROVIDER'],
+      ['unknown-deployment', { registry: { network: id => base.registry.network(id), deployment: () => null } }, 'UNSUPPORTED_PROVIDER'],
+      ['network-id-mismatch', {
+        registry: {
+          network: id => { const n = base.registry.network(id); return n ? { ...n, id: 'wrong-id' } : null; },
+          deployment: (nid, did) => base.registry.deployment(nid, did),
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['deployment-id-mismatch', {
+        registry: {
+          network: id => base.registry.network(id),
+          deployment: (nid, did) => { const d = base.registry.deployment(nid, did); return d ? { ...d, id: 'wrong-dep' } : null; },
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['network-chain-solana', {
+        registry: {
+          network: id => { const n = base.registry.network(id); return n ? { ...n, chain: 'solana' } : null; },
+          deployment: (nid, did) => base.registry.deployment(nid, did),
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['network-finality-kind', {
+        registry: {
+          network: id => { const n = base.registry.network(id); return n ? { ...n, finality: { kind: 'block-confirmations' } } : null; },
+          deployment: (nid, did) => base.registry.deployment(nid, did),
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['deployment-protocol-v2', {
+        registry: {
+          network: id => base.registry.network(id),
+          deployment: (nid, did) => { const d = base.registry.deployment(nid, did); return d ? { ...d, protocolVersion: 2 } : null; },
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['chain-id-u256-overflow', {
+        registry: {
+          network: id => { const n = base.registry.network(id); return n ? { ...n, chainIdentity: (1n << 256n).toString() } : null; },
+          deployment: (nid, did) => base.registry.deployment(nid, did),
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['runtime-kind-solana', {
+        registry: {
+          network: id => base.registry.network(id),
+          deployment: (nid, did) => { const d = base.registry.deployment(nid, did); return d ? { ...d, runtime: { ...d.runtime, kind: 'solana-bpf' } } : null; },
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
       ['upgradeable-runtime', {
         registry: {
           network: id => base.registry.network(id),
@@ -675,6 +867,16 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
           network: id => {
             const n = base.registry.network(id);
             return n ? { ...n, assets: n.assets.map(a => ({ ...a, transferPolicy: 'fee-on-transfer' })) } : null;
+          },
+          deployment: (nid, did) => base.registry.deployment(nid, did),
+        },
+      }, 'UNSUPPORTED_PROVIDER'],
+      ['unadmitted-erc20-asset', { useErc20: true, terms: { asset: randAddress(rng) } }, 'UNSUPPORTED_PROVIDER'],
+      ['asset-kind-mismatch-null-addr', {
+        registry: {
+          network: id => {
+            const n = base.registry.network(id);
+            return n ? { ...n, assets: [{ id: 'native', kind: 'erc20', address: null, transferPolicy: 'exact-transfer' }] } : null;
           },
           deployment: (nid, did) => base.registry.deployment(nid, did),
         },
@@ -837,6 +1039,9 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
     let getterHits = 0;
     const hostileBlock = { number: '0x10', timestamp: '0x5dc' };
     Object.defineProperty(hostileBlock, 'hash', { enumerable: true, get() { getterHits++; return FIN_HASH; } });
+    const customProtoBlock = Object.assign(Object.create({}), { number: '0x10', hash: FIN_HASH, timestamp: '0x5dc' });
+    const nonEnumBlock = { number: '0x10', timestamp: '0x5dc' };
+    Object.defineProperty(nonEnumBlock, 'hash', { enumerable: false, value: FIN_HASH });
 
     const rpcFaults = [
       ['chainId-1st', { chainId1: '0x1', chainId2: '0x7a69' }, 'WRONG_CHAIN'],
@@ -846,21 +1051,24 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
       ['genesis-2nd-drift', { genesis2: { number: '0x0', hash: BAD_HASH, timestamp: '0x0' } }, 'WRONG_CHAIN'],
       ['fin-null', { intercept: a => (a.method === 'eth_getBlockByNumber' && a.params[0] === 'finalized' ? null : undefined) }, 'UNAVAILABLE'],
       ['fin-hostile-getter', { intercept: a => (a.method === 'eth_getBlockByNumber' && a.params[0] === 'finalized' ? hostileBlock : undefined) }, 'INTEGRITY_FAILURE'],
+      ['fin-custom-proto', { intercept: a => (a.method === 'eth_getBlockByNumber' && a.params[0] === 'finalized' ? customProtoBlock : undefined) }, 'INTEGRITY_FAILURE'],
+      ['fin-non-enum-field', { intercept: a => (a.method === 'eth_getBlockByNumber' && a.params[0] === 'finalized' ? nonEnumBlock : undefined) }, 'INTEGRITY_FAILURE'],
       ['fin-recheck-1', { finRecheck1: { number: '0x10', hash: BAD_HASH, timestamp: hexQty(1500) } }, 'INTEGRITY_FAILURE'],
       ['fin-recheck-2', { finRecheck2: { number: '0x10', hash: BAD_HASH, timestamp: hexQty(1500) } }, 'INTEGRITY_FAILURE'],
       ['bad-code-hash', { code: '0x6000' }, 'INTEGRITY_FAILURE'],
       ['empty-code', { code: '0x' }, 'INTEGRITY_FAILURE'],
-      ['oversized-code', { code: `0x${'00'.repeat(NATIVE_PAYMENT_PREFLIGHT_LIMITS.maxRuntimeBytes + 1)}` }, 'INTEGRITY_FAILURE'],
       ['bad-tradeIdOf', { tradeIdResp: BAD_HASH }, 'INTEGRITY_FAILURE'],
       ['bad-fin-trade-len', { finTradeRaw: '0x1234' }, 'INTEGRITY_FAILURE'],
       ['bad-latest-trade-len', { latestTradeRaw: '0x1234' }, 'INTEGRITY_FAILURE'],
       ['latest-height-lt-fin', { latestNumber: 15 }, 'INTEGRITY_FAILURE'],
       ['latest-time-lt-fin', { latestTimestamp: 1499 }, 'INTEGRITY_FAILURE'],
-      ['latest-same-num-diff-hash', { latestNumber: 16, latestHash: BAD_HASH }, 'INTEGRITY_FAILURE'],
+      ['latest-same-num-diff-hash', { latestNumber: 16, latestHash: BAD_HASH, latestTimestamp: 1500 }, 'INTEGRITY_FAILURE'],
+      ['latest-same-num-diff-time', { latestNumber: 16, latestHash: FIN_HASH, latestTimestamp: 1501 }, 'INTEGRITY_FAILURE'],
       ['latest-recheck-drift', { latestRecheck: { number: '0x11', hash: BAD_HASH, timestamp: hexQty(1500) } }, 'INTEGRITY_FAILURE'],
       ['clock-backward-in-read', { clockDeltaOnChainId: -1 }, 'UNAVAILABLE'],
       ['clock-timeout-in-read', { clockDeltaOnChainId: 10_000 }, 'TIMEOUT'],
-      ['timestamp-overflow-u64', { finTimestamp: 1n << 64n }, 'INTEGRITY_FAILURE'],
+      ['timestamp-overflow-u64-both', { finTimestamp: 1n << 64n, latestTimestamp: 1n << 64n }, 'INTEGRITY_FAILURE'],
+      ['timestamp-overflow-u64-latest', { latestTimestamp: 1n << 64n }, 'INTEGRITY_FAILURE'],
     ];
 
     for (const [label, st, code] of rpcFaults) {
@@ -874,16 +1082,49 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
       }
     }
     assert.equal(getterHits, 0, `${tag}: hostile block getter never evaluated`);
+
+    // P12: unshadowed maxRuntimeBytes boundary (digest pinned to exact payload!)
+    const maxBytes = new Uint8Array(NATIVE_PAYMENT_PREFLIGHT_LIMITS.maxRuntimeBytes);
+    maxBytes.fill(0x60);
+    const overBytes = new Uint8Array(NATIVE_PAYMENT_PREFLIGHT_LIMITS.maxRuntimeBytes + 1);
+    overBytes.fill(0x60);
+    const maxHex = `0x${toHex(maxBytes)}`;
+    const overHex = `0x${toHex(overBytes)}`;
+    const maxDigest = toHex(keccak256(maxBytes));
+    const overDigest = toHex(keccak256(overBytes));
+
+    const fMaxOk = await buildPreflightFixture({
+      mutateRaw: (_r, net) => { net.deployments[0].runtime.keccak256 = maxDigest; },
+      state: { code: maxHex },
+    });
+    try {
+      const rOk = await fMaxOk.created.value.read();
+      assert.equal(rOk.ok && rOk.value.decision === 'allow-guidance', true, `${tag}: exact 24576B runtime code accepted when digest matches`);
+    } finally {
+      fMaxOk.created.value.dispose();
+    }
+
+    const fOverFail = await buildPreflightFixture({
+      mutateRaw: (_r, net) => { net.deployments[0].runtime.keccak256 = overDigest; },
+      state: { code: overHex },
+    });
+    try {
+      const rOver = await fOverFail.created.value.read();
+      assert.equal(rOver.ok === false && rOver.error.code === 'INTEGRITY_FAILURE', true, `${tag}: 24577B runtime code refused even when digest matches`);
+    } finally {
+      fOverFail.created.value.dispose();
+    }
   }
 
-  // Concurrency (CONFLICT), pre-abort, mid-flight abort, invalidate & dispose!
+  // Concurrency (CONFLICT), G18 guidance revocation on new read & idle invalidate (P36, P62), abort & dispose!
   {
+    let blockNextRead = false;
     const gate = deferred();
     const entered = deferred();
     const f = await buildPreflightFixture({
       state: {
         intercept: a => {
-          if (a.method === 'eth_chainId') {
+          if (blockNextRead && a.method === 'eth_chainId') {
             entered.resolve();
             return gate.promise;
           }
@@ -893,17 +1134,35 @@ test('PBT: createEvmPaymentPreflight finalized/latest veto split, 900s buffer, 3
     });
     const p = f.created.value;
     try {
+      // Establish valid guidance first -> view() returns allow-guidance!
+      const initialOk = await p.read();
+      assert.equal(initialOk.ok && initialOk.value.decision === 'allow-guidance', true, `${tag}: initial guidance established`);
+      assert.equal(p.view().ok, true, `${tag}: view returns cached guidance`);
+
+      // P62: idle invalidate() MUST immediately revoke cached guidance!
+      p.invalidate();
+      assert.equal(p.view().ok === false && p.view().error.code === 'UNAVAILABLE', true, `${tag}: idle invalidate revokes cached guidance`);
+
+      // Re-establish cached guidance, then start a blocked 2nd read -> P36: new read MUST clear last BEFORE completion!
+      f.state.chainIdCalls = 0;
+      f.state.genesisCalls = 0;
+      f.state.finTagCalls = 0;
+      assert.equal((await p.read()).ok && p.view().ok, true, `${tag}: guidance re-established before in-flight read test`);
+
       const preAc = new AbortController();
       preAc.abort();
       assert.equal((await p.read(preAc.signal)).error.code, 'CANCELLED', `${tag}: pre-aborted read -> CANCELLED`);
 
+      blockNextRead = true;
       const ac = new AbortController();
       const first = p.read(ac.signal);
       await entered.promise;
+      assert.equal(p.view().ok === false && p.view().error.code === 'UNAVAILABLE', true, `${tag}: starting new read immediately hides previous guidance`);
       const second = await p.read();
       assert.equal(second.ok === false && second.error.code === 'CONFLICT', true, `${tag}: concurrent read -> CONFLICT`);
       ac.abort();
       assert.equal((await first).error.code, 'CANCELLED', `${tag}: mid-flight abort -> CANCELLED`);
+      assert.equal(p.view().ok === false && p.view().error.code === 'UNAVAILABLE', true, `${tag}: view stays UNAVAILABLE after cancelled read`);
       gate.resolve('0x7a69');
     } finally {
       p.dispose();
@@ -1055,29 +1314,30 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
       ...(overrides.journal ?? {}),
     };
 
-    const provider = {
-      request: async ({ method, params }) => {
-        events.push(method);
-        if (overrides.onRpc) {
-          const out = await overrides.onRpc({ method, params, accountsCalls, chainCalls, state });
-          if (out !== undefined) return out;
-        }
-        if (method === 'eth_accounts') {
-          accountsCalls++;
-          return [account];
-        }
-        if (method === 'eth_chainId') {
-          chainCalls++;
-          return '0x7a69';
-        }
-        if (method === 'eth_sendTransaction') {
-          sendParams.push(params);
-          return overrides.sendHash ?? txHashUpper;
-        }
-        throw new Error(`unexpected ${method}`);
-      },
-      ...(overrides.provider ?? {}),
+    const baseProviderRequest = async ({ method, params }) => {
+      events.push(method);
+      if (overrides.onRpc) {
+        const out = await overrides.onRpc({ method, params, accountsCalls, chainCalls, state });
+        if (out !== undefined) return out;
+      }
+      if (method === 'eth_accounts') {
+        accountsCalls++;
+        return [account];
+      }
+      if (method === 'eth_chainId') {
+        chainCalls++;
+        return '0x7a69';
+      }
+      if (method === 'eth_sendTransaction') {
+        sendParams.push(params);
+        return overrides.sendHash ?? txHashUpper;
+      }
+      throw new Error(`unexpected ${method}`);
     };
+
+    const provider = overrides.providerFactory
+      ? overrides.providerFactory({ baseRequest: baseProviderRequest, setCurrent: v => { current = v; } })
+      : { request: baseProviderRequest, ...(overrides.provider ?? {}) };
 
     const validateCanonical =
       overrides.validateCanonical ??
@@ -1093,8 +1353,12 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
       journal,
       validateCanonical,
     });
-    return { execution, intent, req, events, sendParams, provider, journal, setCurrent: v => { current = v; }, getState: () => state };
+    return { execution, intent, events, sendParams, provider, journal, setCurrent: v => { current = v; } };
   }
+
+  const flushTurns = async () => {
+    for (let t = 0; t < 6; t++) await (async () => {})();
+  };
 
   // 1. Constructor validation.
   const baseForCtor = makeExecSetup();
@@ -1139,14 +1403,29 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
     assert.equal((await sLocked.execution.submit(sLocked.intent, 0)).error.code, 'LOCKED', `${tag}: !isCurrent() -> LOCKED`);
     sLocked.execution.dispose();
 
+    // L3 (E16): truthy non-boolean isCurrent() MUST fail LOCKED!
+    const sTruthyCurrent = makeExecSetup({ isCurrent: () => 'yes' });
+    assert.equal((await sTruthyCurrent.execution.submit(sTruthyCurrent.intent, 0)).error.code, 'LOCKED', `${tag}: truthy non-boolean isCurrent() -> LOCKED`);
+    sTruthyCurrent.execution.dispose();
+
     const sBadSig = makeExecSetup();
     assert.equal((await sBadSig.execution.submit(sBadSig.intent, 0, { aborted: false })).error.code, 'INVALID_INPUT', `${tag}: fake AbortSignal object -> INVALID_INPUT`);
     const forgedProtoSig = Object.create(AbortSignal.prototype);
     assert.equal((await sBadSig.execution.submit(sBadSig.intent, 0, forgedProtoSig)).error.code, 'INVALID_INPUT', `${tag}: forged AbortSignal prototype -> INVALID_INPUT`);
+    // M3 (E12): real AbortSignal with tampered prototype -> INVALID_INPUT!
+    const tamperedAc = new AbortController();
+    Object.setPrototypeOf(tamperedAc.signal, Object.create(AbortSignal.prototype));
+    assert.equal((await sBadSig.execution.submit(sBadSig.intent, 0, tamperedAc.signal)).error.code, 'INVALID_INPUT', `${tag}: real AbortSignal with tampered prototype -> INVALID_INPUT`);
+
     const preAc = new AbortController();
     preAc.abort();
     assert.equal((await sBadSig.execution.submit(sBadSig.intent, 0, preAc.signal)).error.code, 'CANCELLED', `${tag}: pre-aborted signal -> CANCELLED`);
     assert.equal((await sBadSig.execution.submit(sBadSig.intent, -1)).error.code, 'INVALID_INPUT', `${tag}: negative expectedRevision -> INVALID_INPUT`);
+    // H8 (E25, E26, E28, E29) + existing intent binding guards!
+    assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, state: 'pending' }, 0)).error.code, 'INVALID_INPUT', `${tag}: non-prepared intent.state -> INVALID_INPUT`);
+    assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, submission: { chain: 'evm', hash: txHashLower, nonce: validReq.nonce } }, 0)).error.code, 'INVALID_INPUT', `${tag}: non-null submission.hash -> INVALID_INPUT`);
+    assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, preparedRequest: JSON.stringify({ ...validReq, from: otherAccount }) }, 0)).error.code, 'INVALID_INPUT', `${tag}: preparedRequest.from !== session.account -> INVALID_INPUT`);
+    assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, preparedRequest: JSON.stringify({ ...validReq, chainId: '1' }) }, 0)).error.code, 'INVALID_INPUT', `${tag}: preparedRequest.chainId !== session.chainId -> INVALID_INPUT`);
     assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, walletGeneration: 9 }, 0)).error.code, 'INVALID_INPUT', `${tag}: mismatched walletGeneration -> INVALID_INPUT`);
     assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, account: otherAccount }, 0)).error.code, 'INVALID_INPUT', `${tag}: mismatched account -> INVALID_INPUT`);
     assert.equal((await sBadSig.execution.submit({ ...sBadSig.intent, submission: { chain: 'evm', hash: null, nonce: '9' } }, 0)).error.code, 'INVALID_INPUT', `${tag}: mismatched submission.nonce -> INVALID_INPUT`);
@@ -1156,9 +1435,14 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
 
     const hostileArr = [];
     Object.defineProperty(hostileArr, '0', { enumerable: true, get() { return account; } });
+    // M3 (E34): hostile accessor ok on validateCanonical result must not be invoked!
+    let validOkGetterHits = 0;
+    const hostileValidRes = { value: undefined };
+    Object.defineProperty(hostileValidRes, 'ok', { enumerable: true, get() { validOkGetterHits++; return true; } });
     const preCases = [
       ['bad-validator-val', { validateCanonical: async () => ({ ok: true, value: 'not-undef' }) }, 'INTEGRITY_FAILURE'],
       ['bad-validator-false', { validateCanonical: async () => ({ ok: false, error: { code: 'CONFLICT' } }) }, 'INTEGRITY_FAILURE'],
+      ['bad-validator-getter-ok', { validateCanonical: async () => hostileValidRes }, 'INTEGRITY_FAILURE'],
       ['wrong-account', { onRpc: ({ method }) => (method === 'eth_accounts' ? [otherAccount] : undefined) }, 'UNAUTHORIZED'],
       ['zero-account', { onRpc: ({ method }) => (method === 'eth_accounts' ? [ZERO_ADDRESS] : undefined) }, 'UNAUTHORIZED'],
       ['empty-accounts', { onRpc: ({ method }) => (method === 'eth_accounts' ? [] : undefined) }, 'UNAUTHORIZED'],
@@ -1183,6 +1467,7 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
         s.execution.dispose();
       }
     }
+    assert.equal(validOkGetterHits, 0, `${tag}: validateCanonical hostile ok getter never evaluated`);
 
     // Active slot resets cleanly after a non-aborted pre-marker failure so next attempt can run!
     let failOnce = true;
@@ -1240,7 +1525,47 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
       }
     }
 
-    // Abort & dispose during pre-marker validator (-> CANCELLED / LOCKED) vs during eth_sendTransaction (-> BROADCAST_UNKNOWN + physical slot held!).
+    // H9 (E58): final provider.request property getter retiring session right before eth_sendTransaction -> BROADCAST_UNKNOWN & 0 sends!
+    {
+      let requestGets = 0;
+      const sGetterRetire = makeExecSetup({
+        providerFactory: ({ baseRequest, setCurrent }) => ({
+          get request() {
+            requestGets++;
+            if (requestGets === 5) setCurrent(false);
+            return baseRequest;
+          },
+        }),
+      });
+      try {
+        const res = await sGetterRetire.execution.submit(sGetterRetire.intent, 0);
+        assert.equal(res.ok === false && res.error.code === 'BROADCAST_UNKNOWN', true, `${tag}: getter retirement on final provider.request lookup -> BROADCAST_UNKNOWN`);
+        assert.equal(requestGets, 5, `${tag}: getter retired exactly on 5th lookup (pre-send)`);
+        assert.equal(sGetterRetire.events.includes('eth_sendTransaction'), false, `${tag}: getter retirement prevents eth_sendTransaction`);
+      } finally {
+        sGetterRetire.execution.dispose();
+      }
+    }
+
+    // M3 (E57): session retired during recordBroadcast -> BROADCAST_UNKNOWN (not ok: true)!
+    {
+      const sRetireRec = makeExecSetup({
+        journal: {
+          recordBroadcast: async () => {
+            sRetireRec.setCurrent(false);
+            return { ok: true, value: undefined };
+          },
+        },
+      });
+      try {
+        const res = await sRetireRec.execution.submit(sRetireRec.intent, 0);
+        assert.equal(res.ok === false && res.error.code === 'BROADCAST_UNKNOWN', true, `${tag}: session retirement during recordBroadcast -> BROADCAST_UNKNOWN`);
+      } finally {
+        sRetireRec.execution.dispose();
+      }
+    }
+
+    // Abort & dispose during pre-marker validator (-> CANCELLED / LOCKED)!
     for (const mode of ['abort', 'dispose']) {
       const entered = deferred();
       const gate = deferred();
@@ -1259,15 +1584,58 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
       const res = await pending;
       assert.equal(res.ok === false && res.error.code === (mode === 'abort' ? 'CANCELLED' : 'LOCKED'), true, `${tag} validator-${mode}: settles ${mode === 'abort' ? 'CANCELLED' : 'LOCKED'}`);
       gate.resolve();
+      await flushTurns();
       assert.equal(sVal.events.includes('eth_sendTransaction'), false, `${tag} validator-${mode}: never sends`);
       sVal.execution.dispose();
     }
 
-    // Physical slot held across abort during in-flight eth_sendTransaction + late resolve never calls recordBroadcast!
-    {
+    // C3 (E21, E23): dispose() AND abort() during in-flight markSending -> BOTH return BROADCAST_UNKNOWN & 0 sends; abort holds physical slot!
+    for (const mode of ['abort', 'dispose']) {
+      const entered = deferred();
+      const gate = deferred();
+      const sMark = makeExecSetup({
+        journal: {
+          reserve: async () => ({ ok: true, value: 'rec-open' }),
+          markSending: async () => {
+            entered.resolve();
+            return gate.promise;
+          },
+        },
+      });
+      try {
+        const ac = new AbortController();
+        const pending = sMark.execution.submit(sMark.intent, 0, ac.signal);
+        await entered.promise;
+        if (mode === 'abort') ac.abort();
+        else sMark.execution.dispose();
+        const res = await pending;
+        assert.equal(res.ok === false && res.error.code === 'BROADCAST_UNKNOWN', true, `${tag} markSending-${mode}: settles BROADCAST_UNKNOWN`);
+        if (mode === 'abort') {
+          const evBefore = sMark.events.length;
+          const intent2 = { ...sMark.intent, intentId: encodeBase64url(randBytes(rng, 32)) };
+          const concurrent = await sMark.execution.submit(intent2, 0);
+          assert.equal(concurrent.ok === false && concurrent.error.code === 'CONFLICT', true, `${tag}: abort during markSending holds physical slot`);
+          assert.equal(sMark.events.length, evBefore, `${tag}: held slot during markSending invokes zero ports`);
+        }
+        gate.resolve({ ok: true, value: undefined });
+        await flushTurns();
+        assert.equal(sMark.events.includes('eth_sendTransaction'), false, `${tag} markSending-${mode}: late mark completion never sends`);
+      } finally {
+        sMark.execution.dispose();
+      }
+    }
+
+    // C1 (E54), C2 (E48), C3 (E20): abort() AND dispose() during in-flight eth_sendTransaction -> BROADCAST_UNKNOWN,
+    // unshadowed physical slot hold (fresh intent + 0 port calls), and flushed check proving recordBroadcast never runs!
+    for (const mode of ['abort', 'dispose']) {
       const entered = deferred();
       const gate = deferred();
       const sSend = makeExecSetup({
+        journal: {
+          reserve: async () => { sSend.events.push('reserve'); return { ok: true, value: 'rec-open' }; },
+          markSending: async () => { sSend.events.push('markSending'); return { ok: true, value: undefined }; },
+          recordBroadcast: async () => { sSend.events.push('recordBroadcast'); return { ok: true, value: undefined }; },
+        },
         onRpc: ({ method }) => {
           if (method === 'eth_sendTransaction') {
             entered.resolve();
@@ -1280,13 +1648,29 @@ test('PBT: parsePreparedEvmRequest canonical bounds & createEvmExecution D9 BROA
         const ac = new AbortController();
         const pending = sSend.execution.submit(sSend.intent, 0, ac.signal);
         await entered.promise;
-        ac.abort();
+        if (mode === 'abort') ac.abort();
+        else sSend.execution.dispose();
         const res = await pending;
-        assert.equal(res.ok === false && res.error.code === 'BROADCAST_UNKNOWN', true, `${tag}: abort during send -> BROADCAST_UNKNOWN`);
-        const concurrent = await sSend.execution.submit(sSend.intent, 0);
-        assert.equal(concurrent.ok === false && concurrent.error.code === 'CONFLICT', true, `${tag}: physical send slot held while provider unsettled`);
+        assert.equal(res.ok === false && res.error.code === 'BROADCAST_UNKNOWN', true, `${tag} send-${mode}: settles BROADCAST_UNKNOWN`);
+
+        const intent2 = { ...sSend.intent, intentId: encodeBase64url(randBytes(rng, 32)) };
+        const eventsBefore = sSend.events.length;
+        if (mode === 'abort') {
+          const concurrent = await sSend.execution.submit(intent2, 0);
+          assert.equal(concurrent.ok === false && concurrent.error.code === 'CONFLICT', true, `${tag}: physical send slot held while provider unsettled`);
+          assert.equal(sSend.events.length, eventsBefore, `${tag}: physical send slot blocks BEFORE calling validateCanonical or journal`);
+        }
+
+        // Resolve provider & flush microtasks BEFORE asserting recordBroadcast was skipped (kills E48) and slot freed (kills E54)!
         gate.resolve(txHashLower);
-        assert.equal(sSend.events.includes('recordBroadcast'), false, `${tag}: late aborted send never calls recordBroadcast`);
+        await flushTurns();
+        assert.equal(sSend.events.includes('recordBroadcast'), false, `${tag} send-${mode}: late resolved send never calls recordBroadcast`);
+
+        if (mode === 'abort') {
+          const afterDrain = await sSend.execution.submit(intent2, 0);
+          assert.equal(afterDrain.ok, true, `${tag}: physical slot freed only AFTER unsettled provider resolves`);
+          assert.equal(sSend.events.length > eventsBefore, true, `${tag}: post-drain submission invokes execution pipeline`);
+        }
       } finally {
         sSend.execution.dispose();
       }
@@ -1438,8 +1822,27 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       leg.setEscrow(`0x${'0'.repeat(384)}`);
       const absent = await leg.reader.readValidated(binding, req(), wanted);
       assert.equal(absent.ok && absent.value.state === 'absent', true, `${tag}: readValidated decodes all-zero absent`);
+
+      // H16 (R93): ERC-20 admitted asset succeeds & unlisted ERC-20 fails UNSUPPORTED_PROVIDER!
+      const wantedToken = { ...wanted, asset: token };
+      leg.setEscrow(encodeLegacy(1, { asset: token }));
+      const erc20Snap = await leg.reader.read(binding, req(), wantedToken);
+      assert.equal(erc20Snap.ok && erc20Snap.value.escrow.asset === token, true, `${tag}: admitted ERC-20 escrow read succeeds`);
+      const unlistedAsset = await leg.reader.read(binding, req(), { ...wanted, asset: otherAddr });
+      assert.equal(unlistedAsset.ok === false && unlistedAsset.error.code === 'UNSUPPORTED_PROVIDER', true, `${tag}: unlisted ERC-20 asset refused UNSUPPORTED_PROVIDER`);
     } finally {
       leg.reader.dispose();
+    }
+
+    // M9 (R94): validateLive final #recheck drift -> INTEGRITY_FAILURE!
+    const liveDrift = makeReader({
+      handle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa' ? { ...b10, hash: hFork } : undefined),
+    });
+    try {
+      const dr = await liveDrift.reader.validateLive('local', 'escrow');
+      assert.equal(dr.ok === false && dr.error.code === 'INTEGRITY_FAILURE', true, `${tag}: validateLive #recheck drift -> INTEGRITY_FAILURE`);
+    } finally {
+      liveDrift.reader.dispose();
     }
 
     const nullProtoLayouts = Object.assign(Object.create(null), { [codeHash]: 'canonical-get-trade-v1' });
@@ -1519,13 +1922,40 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       s.reader.dispose();
     }
 
+    // H11 (R42): digest-pinned MAX_RUNTIME_CODE_BYTES exact cap vs +1 overflow!
+    const exactCodeBytes = new Uint8Array(MAX_RUNTIME_CODE_BYTES);
+    exactCodeBytes.fill(0x60);
+    const overCodeBytes = new Uint8Array(MAX_RUNTIME_CODE_BYTES + 1);
+    overCodeBytes.fill(0x60);
+    const exactCodeHex = `0x${toHex(exactCodeBytes)}`;
+    const overCodeHex = `0x${toHex(overCodeBytes)}`;
+    const exactCodeDigest = toHex(keccak_256(exactCodeBytes));
+    const overCodeDigest = toHex(keccak_256(overCodeBytes));
+
+    const mMaxCode = makeReader({
+      deployment: { runtime: { kind: 'evm-code', keccak256: exactCodeDigest, upgradeable: false } },
+      handle: i => (i.method === 'eth_getCode' ? exactCodeHex : undefined),
+    });
+    try {
+      assert.equal((await mMaxCode.reader.read(binding, req(), wanted)).ok, true, `${tag}: exact MAX_RUNTIME_CODE_BYTES accepted when digest matches`);
+    } finally {
+      mMaxCode.reader.dispose();
+    }
+
     const liveFaults = [
       ['wrong-chain', { handle: i => (i.method === 'eth_chainId' ? '0x1' : undefined) }, 'WRONG_CHAIN'],
-      ['wrong-genesis', { network: { genesisHash: hFork } }, 'WRONG_CHAIN'],
+      ['wrong-genesis-hash', { network: { genesisHash: hFork } }, 'WRONG_CHAIN'],
+      ['wrong-genesis-height', { handle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x0' ? { number: '0x1', hash: genHash, timestamp: '0x1' } : undefined) }, 'WRONG_CHAIN'],
+      ['network-chain-solana', { network: { chain: 'solana' } }, 'UNSUPPORTED_PROVIDER'],
+      ['network-finality-kind', { network: { finality: { kind: 'confirmations' } } }, 'UNSUPPORTED_PROVIDER'],
+      ['runtime-kind-other', { deployment: { runtime: { kind: 'other', keccak256: codeHash, upgradeable: false } } }, 'UNSUPPORTED_PROVIDER'],
       ['upgradeable', { deployment: { runtime: { kind: 'evm-code', keccak256: codeHash, upgradeable: true } } }, 'UNSUPPORTED_PROVIDER'],
       ['unsupported-asset', { deployment: { supportedAssetIds: [] } }, 'UNSUPPORTED_PROVIDER'],
       ['bad-code', { handle: i => (i.method === 'eth_getCode' ? '0x6000' : undefined) }, 'INTEGRITY_FAILURE'],
-      ['oversized-code', { handle: i => (i.method === 'eth_getCode' ? `0x${'00'.repeat(MAX_RUNTIME_CODE_BYTES + 1)}` : undefined) }, 'INTEGRITY_FAILURE'],
+      ['oversized-code-digest-pinned', {
+        deployment: { runtime: { kind: 'evm-code', keccak256: overCodeDigest, upgradeable: false } },
+        handle: i => (i.method === 'eth_getCode' ? overCodeHex : undefined),
+      }, 'INTEGRITY_FAILURE'],
       ['hostile-hdr', { handle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === 'finalized' ? hostileHdr : undefined) }, 'INTEGRITY_FAILURE'],
       ['recheck-hash', { handle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa' ? { ...b10, hash: hFork } : undefined) }, 'INTEGRITY_FAILURE'],
       ['recheck-time', { handle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa' ? { ...b10, timestamp: '0x65' } : undefined) }, 'INTEGRITY_FAILURE'],
@@ -1543,7 +1973,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
     assert.equal(getterHits, 0, `${tag}: hostile header getter never evaluated`);
   }
 
-  // 4. receipt(): unknown, pending, finalized (success & reverted), reorged, and binding mismatches!
+  // 4. receipt(): unknown, pending, finalized (success & reverted), reorged, split-backend anchor, final recheck & binding mismatches!
   {
     const expectedTx = { hash: txHash, from: seller, to: contract, data: txData, value: '0', nonce: '9' };
     const nativeReceipt = { transactionHash: txHash, blockHash: h10, blockNumber: '0xa', from: seller, to: contract, status: '0x1' };
@@ -1604,9 +2034,47 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       rReorg.reader.dispose();
     }
 
+    // H13 (R69): split-backend canonical header at finalized height disagrees with anchor hash (1st 0xa=hFork, 2nd #recheck 0xa=h10)!
+    let split0xaCalls = 0;
+    const rSplitAnchor = mkReceiptReader(
+      { blockHash: hFork },
+      { blockHash: hFork },
+      i => {
+        if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') {
+          split0xaCalls++;
+          return split0xaCalls === 1 ? { ...b10, hash: hFork } : b10;
+        }
+        return undefined;
+      },
+    );
+    try {
+      const r = await rSplitAnchor.reader.receipt(binding, expectedTx);
+      assert.equal(r.ok === false && r.error.code === 'INTEGRITY_FAILURE', true, `${tag}: split-backend canonical header at finalized height -> INTEGRITY_FAILURE`);
+    } finally {
+      rSplitAnchor.reader.dispose();
+    }
+
+    // H17 (R95): receipt final #recheck drift (1st 0xa=b10 for inclusion, 2nd 0xa=hFork for #recheck)!
+    let recheck0xaCalls = 0;
+    const rRecheckDrift = mkReceiptReader({}, {}, i => {
+      if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') {
+        recheck0xaCalls++;
+        return recheck0xaCalls === 1 ? b10 : { ...b10, hash: hFork };
+      }
+      return undefined;
+    });
+    try {
+      const r = await rRecheckDrift.reader.receipt(binding, expectedTx);
+      assert.equal(r.ok === false && r.error.code === 'INTEGRITY_FAILURE', true, `${tag}: receipt final #recheck drift -> INTEGRITY_FAILURE`);
+    } finally {
+      rRecheckDrift.reader.dispose();
+    }
+
+    // H12 (R56, R58) + M7 (R61): unshadowed receipt.from/tx.from and tx.blockNumber mismatches!
     const receiptFaults = [
       [{ transactionHash: hFork }, {}],
-      [{ from: buyer }, {}],
+      [{ from: buyer }, { from: buyer }],
+      [{}, { from: buyer }],
       [{ to: buyer }, {}],
       [{ status: '0x2' }, {}],
       [{}, { to: buyer }],
@@ -1614,6 +2082,7 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       [{}, { input: '0xdeadbeef' }],
       [{}, { value: '0x1' }],
       [{}, { blockHash: hFork }],
+      [{}, { blockNumber: '0x9' }],
     ];
     for (let i = 0; i < receiptFaults.length; i++) {
       const m = mkReceiptReader(receiptFaults[i][0], receiptFaults[i][1]);
@@ -1734,6 +2203,24 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
     });
     assert.equal(relPrior.ok && relPrior.value.height === '9', true, `${tag}: settlement with prior9 < observed10 succeeds`);
 
+    // M4 (R79): Happy released with prior10 > observed9 (included at block 9)!
+    const relPriorGtObs = await runSettlement({
+      observed: prior9,
+      previous: observed10,
+      receiptOv: { blockNumber: '0x9', blockHash: h9 },
+      txOv: { blockNumber: '0x9', blockHash: h9 },
+      logs: [{ ...baseLog, blockNumber: '0x9', blockHash: h9 }],
+    });
+    assert.equal(relPriorGtObs.ok && relPriorGtObs.value.height === '9', true, `${tag}: settlement with prior10 > observed9 succeeds`);
+
+    // H10 (R08): exact 64-log positive control (63 non-escrow + 1 escrow log)!
+    const exact64Logs = [
+      ...Array.from({ length: 63 }, (_, i) => ({ ...otherContractLog, logIndex: hexQty(i + 1) })),
+      { ...baseLog, logIndex: hexQty(64) },
+    ];
+    const rel64Ok = await runSettlement({ logs: exact64Logs });
+    assert.equal(rel64Ok.ok && rel64Ok.value.logs.length === 1, true, `${tag}: exact 64-log receipt accepted`);
+
     // Happy refunded (timestamp 100 >= expiry 100, non-seller buyer payer allowed)!
     const refundWanted = { ...wanted, expirySeconds: '100' };
     const refOk = await runSettlement({
@@ -1743,6 +2230,18 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
     });
     assert.equal(refOk.ok && refOk.value.payer === buyer, true, `${tag}: settlement(refunded) succeeds at timestamp===expiry with buyer payer`);
 
+    const txAt9 = {
+      receiptOv: { blockNumber: '0x9', blockHash: h9 },
+      txOv: { blockNumber: '0x9', blockHash: h9 },
+      logs: [{ ...baseLog, blockNumber: '0x9', blockHash: h9 }],
+    };
+    const over64WithEscrow = [
+      ...Array.from({ length: 64 }, (_, i) => ({ ...otherContractLog, logIndex: hexQty(i + 1) })),
+      { ...baseLog, logIndex: hexQty(65) },
+    ];
+    let split0x9Calls = 0;
+    let settleRecheckCalls = 0;
+
     // Settlement refusals!
     const settleRefusals = [
       ['legacy-layout', { layout: 'legacy-escrows-v1' }, 'UNSUPPORTED_PROVIDER'],
@@ -1751,7 +2250,12 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       ['escrow-state-mismatch', { escrowEncoded: encodeCanonical(1) }, 'INTEGRITY_FAILURE'],
       ['unfinalized-inclusion', { receiptOv: { blockNumber: '0xb', blockHash: h11 }, txOv: { blockNumber: '0xb', blockHash: h11 }, logs: [{ ...baseLog, blockNumber: '0xb', blockHash: h11 }] }, 'UNAVAILABLE'],
       ['reverted', { receiptOv: { status: '0x0' } }, 'INTEGRITY_FAILURE'],
+      ['released-wrong-payer', { receiptOv: { from: buyer }, txOv: { from: buyer } }, 'INTEGRITY_FAILURE'],
       ['zero-gasUsed', { receiptOv: { gasUsed: '0x0' } }, 'INTEGRITY_FAILURE'],
+      ['fee-u256-overflow', {
+        receiptOv: { gasUsed: '0x100000000000000000000000000000000', effectiveGasPrice: '0x100000000000000000000000000000000' },
+        txOv: { gas: '0x100000000000000000000000000000000', gasPrice: '0x100000000000000000000000000000000' },
+      }, 'INTEGRITY_FAILURE'],
       ['gas-lt-gasUsed', { txOv: { gas: '0x5207' } }, 'INTEGRITY_FAILURE'],
       ['gasPrice-mismatch', { txOv: { gasPrice: '0x3' } }, 'INTEGRITY_FAILURE'],
       ['wrong-tx-chainId', { txOv: { chainId: '0x1' } }, 'INTEGRITY_FAILURE'],
@@ -1760,15 +2264,78 @@ test('PBT: EvmChainReader legacy/canonical layouts, EIP-1898 pinning, receipt & 
       ['no-escrow-logs', { logs: [otherContractLog] }, 'INTEGRITY_FAILURE'],
       ['non-monotonic-logIndex', { logs: [baseLog, baseLog] }, 'INTEGRITY_FAILURE'],
       ['too-many-escrow-logs', { logs: [{ ...baseLog, logIndex: '0x1' }, { ...baseLog, logIndex: '0x2' }, { ...baseLog, logIndex: '0x3' }] }, 'INTEGRITY_FAILURE'],
-      ['over-64-logs', { logs: Array.from({ length: 65 }, (_, i) => ({ ...otherContractLog, logIndex: hexQty(i + 1) })) }, 'INTEGRITY_FAILURE'],
+      ['over-64-logs-with-escrow', { logs: over64WithEscrow }, 'INTEGRITY_FAILURE'],
       ['removed-log', { logs: [{ ...baseLog, removed: true }] }, 'INTEGRITY_FAILURE'],
       ['bad-log-data-len', { logs: [{ ...baseLog, data: '0x1234' }] }, 'INTEGRITY_FAILURE'],
       ['wrong-log-txHash', { logs: [{ ...baseLog, transactionHash: hFork }] }, 'INTEGRITY_FAILURE'],
       ['wrong-log-blockHash', { logs: [{ ...baseLog, blockHash: hFork }] }, 'INTEGRITY_FAILURE'],
+      ['wrong-log-blockNumber', { logs: [{ ...baseLog, blockNumber: '0x9' }] }, 'INTEGRITY_FAILURE'],
+      ['wrong-log-txIndex', { logs: [{ ...baseLog, transactionIndex: '0x3' }] }, 'INTEGRITY_FAILURE'],
+      ['too-many-log-topics', { logs: [{ ...baseLog, topics: Array.from({ length: 5 }, () => `0x${randHex(rng, 32)}`) }] }, 'INTEGRITY_FAILURE'],
       ['wrong-observed-hash', { observed: { ...observed10, hash: hFork } }, 'INTEGRITY_FAILURE'],
+      ['wrong-observed-time-at-head', { observed: { ...observed10, timestampSeconds: '99' } }, 'INTEGRITY_FAILURE'],
       ['observed-above-head', { observed: { ...observed10, height: '11' } }, 'INTEGRITY_FAILURE'],
-      ['prior-time-gt-obs', { previous: { ...prior9, timestampSeconds: '101' } }, 'INTEGRITY_FAILURE'],
-      ['predates-fail-late-tx', { previous: prior9 }, 'INTEGRITY_FAILURE'],
+      ['headTime-lt-observed-time', {
+        ...txAt9,
+        observed: { ...prior9, timestampSeconds: '101' },
+        previous: { ...prior9, timestampSeconds: '101' },
+        extraHandle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9' ? { number: '0x9', hash: h9, timestamp: '0x65' } : undefined),
+      }, 'INTEGRITY_FAILURE'],
+      ['prior-hist-hash-mismatch', { ...txAt9, previous: { ...prior9, hash: hFork } }, 'INTEGRITY_FAILURE'],
+      ['prior-hist-time-mismatch', { ...txAt9, previous: { ...prior9, timestampSeconds: '89' } }, 'INTEGRITY_FAILURE'],
+      ['prior-eq-obs-hash-mismatch', { ...txAt9, observed: observed10, previous: { ...observed10, hash: hFork } }, 'INTEGRITY_FAILURE'],
+      ['prior-eq-obs-time-mismatch', { ...txAt9, observed: observed10, previous: { ...observed10, timestampSeconds: '99' } }, 'INTEGRITY_FAILURE'],
+      ['prior-lt-obs-time-inversion', {
+        ...txAt9,
+        observed: { height: '10', hash: h10, timestampSeconds: '95', codeKeccak256: codeHash },
+        previous: { height: '9', hash: h9, timestampSeconds: '100', codeKeccak256: codeHash },
+        extraHandle: i => {
+          if (i.method === 'eth_getBlockByNumber' && (i.params[0] === 'finalized' || i.params[0] === '0xb')) return b11;
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') return { number: '0xa', hash: h10, timestamp: '0x5f' };
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9') return { number: '0x9', hash: h9, timestamp: '0x64' };
+          return undefined;
+        },
+      }, 'INTEGRITY_FAILURE'],
+      ['prior-gt-obs-time-inversion', {
+        ...txAt9,
+        observed: { height: '9', hash: h9, timestampSeconds: '100', codeKeccak256: codeHash },
+        previous: { height: '10', hash: h10, timestampSeconds: '95', codeKeccak256: codeHash },
+        extraHandle: i => {
+          if (i.method === 'eth_getBlockByNumber' && (i.params[0] === 'finalized' || i.params[0] === '0xb')) return b11;
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') return { number: '0xa', hash: h10, timestamp: '0x5f' };
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9') return { number: '0x9', hash: h9, timestamp: '0x64' };
+          return undefined;
+        },
+      }, 'INTEGRITY_FAILURE'],
+      ['predates-fail-late-tx-vs-prior', { previous: prior9 }, 'INTEGRITY_FAILURE'],
+      ['predates-fail-late-tx-vs-obs', { observed: prior9, previous: prior9 }, 'INTEGRITY_FAILURE'],
+      ['predates-same-height-split-time', {
+        ...txAt9,
+        observed: prior9,
+        previous: prior9,
+        extraHandle: i => {
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9') {
+            split0x9Calls++;
+            return split0x9Calls === 1 ? b9 : { number: '0x9', hash: h9, timestamp: '0x5b' };
+          }
+          return undefined;
+        },
+      }, 'INTEGRITY_FAILURE'],
+      ['predates-lt-height-time-gt-obs', {
+        ...txAt9,
+        observed: observed10,
+        previous: observed10,
+        extraHandle: i => (i.method === 'eth_getBlockByNumber' && i.params[0] === '0x9' ? { number: '0x9', hash: h9, timestamp: '0x69' } : undefined),
+      }, 'INTEGRITY_FAILURE'],
+      ['settlement-final-recheck-drift', {
+        extraHandle: i => {
+          if (i.method === 'eth_getBlockByNumber' && i.params[0] === '0xa') {
+            settleRecheckCalls++;
+            return settleRecheckCalls === 1 ? b10 : { ...b10, hash: hFork };
+          }
+          return undefined;
+        },
+      }, 'INTEGRITY_FAILURE'],
       ['released-at-expiry', { expected: refundWanted, escrowEncoded: encodeCanonical(2, { expirySeconds: '100' }) }, 'INTEGRITY_FAILURE'],
       ['refunded-before-expiry', { state: 'refunded', escrowEncoded: encodeCanonical(3) }, 'INTEGRITY_FAILURE'],
       ['malformed-credit', { creditResp: '0x0' }, 'INTEGRITY_FAILURE'],
