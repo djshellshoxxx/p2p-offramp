@@ -844,6 +844,7 @@ async function expectUncertainWrite(work, msg) {
     caught = err;
   }
   assert.equal(caught instanceof UncertainWrite, true, `${msg} (expected UncertainWrite, got ${String(caught)})`);
+  assert.equal(caught.name, 'UncertainWrite', `${msg} (name UncertainWrite)`);
   assert.equal(isUncertainWrite(caught), true, `${msg} (isUncertainWrite)`);
   assert.equal(caught.code, 'UNAVAILABLE', `${msg} (code UNAVAILABLE)`);
   return caught;
@@ -1052,13 +1053,32 @@ test('PBT: journal.ts v1/v2 loadIntents, storeIntent, reserveIntentV2, storeInte
     await expectSolanaFailure(() => reserveIntentV2({ ...ctx.jf.journal, update: undefined }, ctx.trade, 4, rec2, null, null), 'UNSUPPORTED_VERSION', `${tag}: reserve without update port -> UNSUPPORTED_VERSION`);
     await expectSolanaFailure(() => reserveIntentV2(ctx.jf.journal, ctx.trade, MAX_RESERVATION_REVISION + 1, rec2, null, null), 'LIMIT_EXCEEDED', `${tag}: reserve expected > MAX_RESERVATION_REVISION -> LIMIT_EXCEEDED`);
 
-    // J50: reserveIntentV2 pre-write verifyIntentForTrade catches foreign trade (CONFLICT) & wrong genesis (WRONG_CHAIN) with 0 writes!
+    // J50, J97, J98: reserveIntentV2 pre-write verification catches wrong genesis/foreign trade & malformed replaces/retire with 0 writes!
     const writesBeforeResVerify = ctx.jf.writes.length;
     const rec2WrongGen = parseSolanaIntent({ ...rec2, genesisHash: key('wrong-res-genesis') });
     const rec2ForeignTrade = parseSolanaIntent({ ...rec2, binding: { ...ctx.trade.binding, tradeId: 'c'.repeat(64) } });
+    ctx.jf.hooks.onReserve = async () => ({
+      ok: true,
+      value: {
+        identity: { binding: ctx.trade.binding, originProfileId: rec2.originProfileId, intentId: rec2.intentId, generation: 5 },
+        record: rec2,
+        revision: 5,
+      },
+    });
     await expectSolanaFailure(() => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2WrongGen, null, null), 'WRONG_CHAIN', `${tag}: reserveIntentV2 wrong genesis -> WRONG_CHAIN`);
     await expectSolanaFailure(() => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2ForeignTrade, null, null), 'CONFLICT', `${tag}: reserveIntentV2 foreign trade -> CONFLICT`);
+    await expectSolanaFailure(
+      () => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, { originProfileId: 'a'.repeat(32), intentId: rec2.intentId, generation: 0 }, null),
+      'INVALID_INPUT',
+      `${tag}: J97 reserveIntentV2 malformed replaces ref -> INVALID_INPUT`,
+    );
+    await expectSolanaFailure(
+      () => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, null, { originProfileId: 'a'.repeat(32), intentId: rec2.intentId, generation: 0 }),
+      'INVALID_INPUT',
+      `${tag}: J98 reserveIntentV2 malformed retire ref -> INVALID_INPUT`,
+    );
     assert.equal(ctx.jf.writes.length, writesBeforeResVerify, `${tag}: reserveIntentV2 pre-write verification performs 0 writes`);
+    ctx.jf.hooks.onReserve = null;
 
     // J51: reserveIntentV2 at exact MAX_RESERVATION_REVISION boundary succeeds!
     ctx.jf.hooks.onReserve = async () => ({
@@ -1073,7 +1093,7 @@ test('PBT: journal.ts v1/v2 loadIntents, storeIntent, reserveIntentV2, storeInte
     assert.equal(maxResOk.revision, MAX_RESERVATION_REVISION + 1, `${tag}: reserveIntentV2 succeeds at exact MAX_RESERVATION_REVISION`);
     ctx.jf.hooks.onReserve = null;
 
-    // reserve response integrity faults + J53 post-reserve verifyIntentForTrade!
+    // reserve response integrity faults + J53 post-reserve verifyIntentForTrade + J99 exactData extra key!
     ctx.jf.hooks.onReserve = async () => { throw new Error('boom'); };
     await expectUncertainWrite(() => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, null, null), `${tag}: reserve throw -> UncertainWrite`);
     ctx.jf.hooks.onReserve = async () => portFailure('TIMEOUT');
@@ -1085,6 +1105,9 @@ test('PBT: journal.ts v1/v2 loadIntents, storeIntent, reserveIntentV2, storeInte
       record: { ...rec2, ...overrides.record },
       revision: overrides.revision ?? 5,
     });
+    // J99: extra own key on reserve response rejected by exactData -> INVALID_INPUT!
+    ctx.jf.hooks.onReserve = async () => ({ ok: true, value: { ...goodReserveValue(), extra: 1 } });
+    await expectSolanaFailure(() => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, null, null), 'INVALID_INPUT', `${tag}: J99 reserve reply extra key -> INVALID_INPUT`);
     // J53: onReserve returning valid intent with wrong genesisHash -> WRONG_CHAIN, or foreign trade -> CONFLICT (not INTEGRITY_FAILURE)!
     ctx.jf.hooks.onReserve = async () => ({ ok: true, value: goodReserveValue({ record: rec2WrongGen }) });
     await expectSolanaFailure(() => reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, null, null), 'WRONG_CHAIN', `${tag}: reserve reply wrong genesis -> WRONG_CHAIN`);
@@ -1107,7 +1130,7 @@ test('PBT: journal.ts v1/v2 loadIntents, storeIntent, reserveIntentV2, storeInte
     const reserved2 = await reserveIntentV2(ctx.jf.journal, ctx.trade, 4, rec2, null, null);
     assert.equal(reserved2.revision === 5 && reserved2.identity.generation === 5 && Object.isFrozen(reserved2), true, `${tag}: reserveIntentV2 succeeds`);
 
-    // storeIntentV2 guards: missing update, J62 verifyIntentForTrade, J64/J65/J67 identity mismatch (assert 0 writes + permissive hook), MAX_SAFE_INTEGER, uncertain, bad next rev!
+    // storeIntentV2 guards: missing update, J62 verifyIntentForTrade, J64/J65/J67 identity mismatch (assert 0 writes + permissive hook), MAX_SAFE_INTEGER, uncertain, J101 non-advancing rev (=== expected) & skipping rev (+2)!
     const canc2 = transitionIntent(rec2, 'cancelled', 205);
     await expectSolanaFailure(() => storeIntentV2({ ...ctx.jf.journal, update: undefined }, ctx.trade, 5, reserved2.identity, canc2), 'UNSUPPORTED_VERSION', `${tag}: storeIntentV2 without update -> UNSUPPORTED_VERSION`);
     const writesBeforeUpdVerify = ctx.jf.writes.length;
@@ -1130,6 +1153,8 @@ test('PBT: journal.ts v1/v2 loadIntents, storeIntent, reserveIntentV2, storeInte
     assert.equal(ctx.jf.writes.length, writesBeforeMaxRev, `${tag}: storeIntentV2 MAX_SAFE_INTEGER performs 0 writes`);
     ctx.jf.hooks.onUpdate = async () => { throw new Error('disk'); };
     await expectUncertainWrite(() => storeIntentV2(ctx.jf.journal, ctx.trade, 5, reserved2.identity, canc2), `${tag}: storeIntentV2 throw -> UncertainWrite`);
+    ctx.jf.hooks.onUpdate = async () => ({ ok: true, value: 5 });
+    await expectSolanaFailure(() => storeIntentV2(ctx.jf.journal, ctx.trade, 5, reserved2.identity, canc2), 'INTEGRITY_FAILURE', `${tag}: J101 storeIntentV2 rev === expected -> INTEGRITY_FAILURE`);
     ctx.jf.hooks.onUpdate = async () => ({ ok: true, value: 7 });
     await expectSolanaFailure(() => storeIntentV2(ctx.jf.journal, ctx.trade, 5, reserved2.identity, canc2), 'INTEGRITY_FAILURE', `${tag}: storeIntentV2 rev !== expected+1 -> INTEGRITY_FAILURE`);
     ctx.jf.hooks.onUpdate = null;
@@ -1288,22 +1313,31 @@ test('PBT: submit.ts error summarizer, anchorBlockhash, prepareIntent & recheckP
     await expectSolanaFailure(() => anchorBlockhash(ctx.context, ctx.trade, plan, preAb.signal), 'CANCELLED', `${tag}: pre-aborted anchorBlockhash -> CANCELLED`);
     assert.equal(ctx.cluster.calls.length, callsBeforePreAb, `${tag}: pre-aborted anchorBlockhash made 0 RPC calls`);
 
-    // Mid-flight abort -> CANCELLED!
+    // S122: Mid-flight abort -> CANCELLED and aborts inner RPC controller signal!
     const midAb = new AbortController();
     const holdAb = deferred();
-    ctx.cluster.handle = async () => {
+    let abortSig = null;
+    ctx.cluster.handle = async inp => {
+      abortSig = inp.signal;
       midAb.abort();
       await holdAb.promise;
       return {};
     };
     await expectSolanaFailure(() => anchorBlockhash(ctx.context, ctx.trade, plan, midAb.signal), 'CANCELLED', `${tag}: mid-flight abort -> CANCELLED`);
     holdAb.resolve();
+    assert.equal(abortSig?.aborted, true, `${tag}: S122 call() mid-flight abort aborted inner controller signal`);
 
-    // Timeout (timeoutMs: 1 with hanging RPC) -> TIMEOUT!
+    // S121: Timeout (timeoutMs: 1 with hanging RPC) -> TIMEOUT and aborts inner RPC controller signal!
     const holdTo = deferred();
-    ctx.cluster.handle = async () => { await holdTo.promise; return {}; };
+    let timeoutSig = null;
+    ctx.cluster.handle = async inp => {
+      timeoutSig = inp.signal;
+      await holdTo.promise;
+      return {};
+    };
     await expectSolanaFailure(() => anchorBlockhash({ ...ctx.context, timeoutMs: 1 }, ctx.trade, plan), 'TIMEOUT', `${tag}: call() timeout -> TIMEOUT`);
     holdTo.resolve();
+    assert.equal(timeoutSig?.aborted, true, `${tag}: S121 call() timeout aborted inner controller signal`);
 
     // RPC throw -> UNAVAILABLE!
     ctx.cluster.handle = async () => { throw new Error('rpc-down'); };
@@ -1334,7 +1368,9 @@ test('PBT: submit.ts error summarizer, anchorBlockhash, prepareIntent & recheckP
     await expectSolanaFailure(() => anchorBlockhash({ ...ctx.context, rpc: getterRpc, assertActive: () => { if (!activeOk) throw new SolanaFailure('LOCKED'); } }, ctx.trade, plan), 'UNAVAILABLE', `${tag}: call() assertActive after rpc.request getter -> UNAVAILABLE`);
     assert.equal(ctx.cluster.calls.length, rpcCallsBeforeAct, `${tag}: call() post-getter assertActive prevented rpc.request`);
 
-    // Blockhash consistency checks: S44 slot < snapshotSlot (0 getBlock calls!), getBlock hash mismatch, lastValid !== height+150, S48 height < snapshotBlockHeight (with matching lastValid!), wrong genesis, floor regression!
+    // Blockhash consistency checks: S124 Array.isArray guard in own(), S44 slot < snapshotSlot (0 getBlock calls!), getBlock hash mismatch, lastValid !== height+150, S48 height < snapshotBlockHeight (with matching lastValid!), wrong genesis, floor regression!
+    ctx.cluster.handle = async inp => inp.method === 'getBlock' ? Object.assign([], { blockhash: ctx.cluster.hashOf(SLOT), blockHeight: ctx.cluster.height }) : undefined;
+    await expectSolanaFailure(() => anchorBlockhash(ctx.context, ctx.trade, plan), 'INTEGRITY_FAILURE', `${tag}: S124 getBlock returning array with named properties -> INTEGRITY_FAILURE`);
     let getBlockHits = 0;
     ctx.cluster.handle = async inp => {
       if (inp.method === 'getLatestBlockhash') {
@@ -1690,6 +1726,19 @@ test('PBT: submit.ts signIntent, D9 durable markAndSend, genesis-bracketed obser
     await expectSolanaFailure(() => signIntent(ctx.context, ctx.trade, prepared, sellerSess), 'USER_REJECTED', `${tag}: wallet rejection -> USER_REJECTED`);
     ctx.wf.hooks.rejectSign = false;
 
+    // S132: assertActive passed into signWithWallet fails on call #3 (after assertStoredCurrent's 2 calls) BEFORE wallet signTransaction is invoked!
+    const signBeforeS132 = ctx.wf.calls.sign.length;
+    let signActCalls = 0;
+    await expectSolanaFailure(
+      () => signIntent({
+        ...ctx.context,
+        assertActive: () => { if (++signActCalls >= 3) throw new SolanaFailure('CANCELLED'); },
+      }, ctx.trade, prepared, sellerSess),
+      'CANCELLED',
+      `${tag}: S132 assertActive inside signWithWallet blocks wallet prompt -> CANCELLED`,
+    );
+    assert.equal(ctx.wf.calls.sign.length, signBeforeS132, `${tag}: S132 prevented wallet signTransaction prompt`);
+
     // assertActive fails right AFTER wallet returns -> CANCELLED, signature NOT persisted!
     let blockAfterSign = false;
     ctx.wf.hooks.onSign = async () => { blockAfterSign = true; };
@@ -1932,9 +1981,20 @@ test('PBT: submit.ts signIntent, D9 durable markAndSend, genesis-bracketed obser
     assert.equal(ctx.cluster.calls.filter(c => c.method === 'isBlockhashValid').length, callsBeforeFloor, `${tag}: observe height < floor stopped before isBlockhashValid`);
     ctx.context.floors.set(NETWORK_ID, ctx.cluster.height - 5);
 
-    // Expiry sub-checks: S99 finalizedSlot < blockhashSlot, finalized isBlockhashValid true, S101 getBlock height > lastValid AND < height, S102 processed context.slot < finalizedSlot, processed isBlockhashValid true, S106 2nd signatureStatus stale slot & late landing!
-    ctx.cluster.handle = async inp => inp.method === 'isBlockhashValid' && inp.params[1].commitment === 'finalized' ? { context: { slot: SLOT - 1 }, value: false } : undefined;
-    await expectSolanaFailure(() => observeIntent(ctx.context, ctx.trade, markedStored.record), 'INTEGRITY_FAILURE', `${tag}: finalized isBlockhashValid context.slot < blockhashSlot -> INTEGRITY_FAILURE`);
+    // Expiry sub-checks: S99 finalizedSlot < blockhashSlot (with valid getBlock fallback & 0 getBlock calls!), finalized isBlockhashValid true, S101 getBlock height > lastValid AND < height, S102 processed context.slot < finalizedSlot, processed isBlockhashValid true, S106 2nd signatureStatus stale slot & late landing!
+    let obsGetBlockHits = 0;
+    ctx.cluster.handle = async inp => {
+      if (inp.method === 'isBlockhashValid' && inp.params[1].commitment === 'finalized') {
+        return { context: { slot: SLOT - 1 }, value: false };
+      }
+      if (inp.method === 'getBlock') {
+        obsGetBlockHits++;
+        return { blockhash: ctx.cluster.hashOf(SLOT - 1), blockHeight: ctx.cluster.height, parentSlot: SLOT - 2 };
+      }
+      return undefined;
+    };
+    await expectSolanaFailure(() => observeIntent(ctx.context, ctx.trade, markedStored.record), 'INTEGRITY_FAILURE', `${tag}: S99 finalized isBlockhashValid context.slot < blockhashSlot -> INTEGRITY_FAILURE`);
+    assert.equal(obsGetBlockHits, 0, `${tag}: S99 finalizedSlot < blockhashSlot rejected before getBlock`);
     ctx.cluster.handle = async inp => inp.method === 'isBlockhashValid' && inp.params[1].commitment === 'finalized' ? { context: { slot: ctx.cluster.slot }, value: true } : undefined;
     await expectSolanaFailure(() => observeIntent(ctx.context, ctx.trade, markedStored.record), 'INTEGRITY_FAILURE', `${tag}: finalized isBlockhashValid=true after expiry -> INTEGRITY_FAILURE`);
     // S101: evidenceHeight = lastValid + 2 (strictly > lastValid, strictly < height = lastValid + 5) -> INTEGRITY_FAILURE!
@@ -2154,6 +2214,7 @@ test('PBT: createSolanaEscrowClient constructor, sessions, direct actions, one-s
     assert.equal((await env.client.prepare(env.trade, sellerSess, 'payout', { createAta: 'yes' })).error.code, 'INVALID_INPUT', `${tag}: prepare non-bool createAta -> INVALID_INPUT`);
     assert.equal((await env.client.prepare(env.trade, sellerSess, 'payout', { maxRentTopUpLamports: '-1' })).error.code, 'INVALID_INPUT', `${tag}: prepare negative maxRentTopUpLamports -> INVALID_INPUT`);
     assert.equal((await env.client.release(env.trade, sellerSess, { rebuildOf: '!' })).error.code, 'INVALID_INPUT', `${tag}: release invalid rebuildOf -> INVALID_INPUT`);
+    assert.equal((await env.client.release(env.trade, sellerSess, { rebuildOf: { bad: 1 } })).error.code, 'INVALID_INPUT', `${tag}: C100 release invalid object rebuildOf -> INVALID_INPUT`);
     assert.equal(env.cluster.calls.length, callsBeforeOpts, `${tag}: option errors refused before RPC`);
 
     // 4. prepareFunding -> confirm / cancel one-shot capability invariants!
@@ -2257,7 +2318,7 @@ test('PBT: createSolanaEscrowClient constructor, sessions, direct actions, one-s
     // 5. Full native lifecycle via prepareFunding+confirm -> C25 read veto -> release -> C49 native rent top-up mismatch -> payout with reconcile!
     const prepFund3 = (await env.client.prepareFunding(env.trade, sellerSess)).value;
     const fundSub = await env.client.confirm(prepFund3, sellerSess);
-    assert.equal(fundSub.ok && fundSub.value.state === 'sent', true, `${tag}: confirm funding succeeds`);
+    assert.equal(fundSub.ok && fundSub.value.state === 'sent' && Object.isFrozen(fundSub.value), true, `${tag}: confirm funding succeeds and returns frozen SolanaSubmission`);
     env.cluster.advance(2);
     env.cluster.setEscrow({ state: 0, paid: 0 });
     env.cluster.land(fundSub.value.signature, { level: 'finalized', err: null });
@@ -2368,7 +2429,10 @@ test('PBT: createSolanaEscrowClient constructor, sessions, direct actions, one-s
     await readIn.promise;
     envSer.jf.hooks.onRead = async () => { op2Reads++; return undefined; };
     const op2P = envSer.client.intents(envSer.trade);
-    assert.equal(op2Reads, 0, `${tag}: C23 queued op2 does not start while op1 holds per-trade lock`);
+    // Execute a genuine unserialized async wallet connect() while op1 holds the per-trade lock;
+    // if serialized() failed to chain locks, op2P would run journal.read during these async turns!
+    const probeConn = await envSer.client.connect(envSer.trade, 'seller');
+    assert.equal(probeConn.ok && op2Reads === 0, true, `${tag}: C23 queued op2 does not start while op1 holds per-trade lock`);
     envSer.cluster.handle = null;
     readHold.resolve();
     const [op1R, op2R] = await Promise.all([op1P, op2P]);
@@ -2528,6 +2592,38 @@ test('PBT: createSolanaEscrowClient constructor, sessions, direct actions, one-s
   } finally {
     envC19.close();
   }
+
+  // (e) C106 (post-read assertActive in act) & C107 (post-read assertActive in prepareReview) + C98 (codeOf plain Error -> UNAVAILABLE)!
+  const envPostRead = setupClientEnv(rng, 'native', { journalOptions: { version: 2 } });
+  try {
+    const sPR = (await envPostRead.client.connect(envPostRead.trade, 'seller')).value;
+    let prJournalReads = 0;
+    envPostRead.jf.hooks.onRead = async () => { prJournalReads++; return undefined; };
+    envPostRead.cluster.handle = async inp => {
+      if (inp.method === 'getMultipleAccounts') envPostRead.jf.setProfile('e'.repeat(32));
+      return undefined;
+    };
+    const bhBefore106 = envPostRead.cluster.calls.filter(c => c.method === 'getLatestBlockhash').length;
+    assert.equal((await envPostRead.client.release(envPostRead.trade, sPR)).error.code, 'LOCKED', `${tag}: C106 act post-read assertActive catches profile switch -> LOCKED`);
+    assert.equal(prJournalReads === 0 && envPostRead.cluster.calls.filter(c => c.method === 'getLatestBlockhash').length === bhBefore106, true, `${tag}: C106 rejected before prepareIntent/getLatestBlockhash`);
+
+    envPostRead.jf.setProfile('a'.repeat(32));
+    assert.equal((await envPostRead.client.prepare(envPostRead.trade, sPR, 'release')).error.code, 'LOCKED', `${tag}: C107 prepareReview post-read assertActive catches profile switch -> LOCKED`);
+    assert.equal(prJournalReads === 0 && envPostRead.cluster.calls.filter(c => c.method === 'getLatestBlockhash').length === bhBefore106, true, `${tag}: C107 rejected before prepareIntent/getLatestBlockhash`);
+  } finally {
+    envPostRead.close();
+  }
+
+  const envCodeOf = setupClientEnv(rng, 'native', { journalOptions: { version: 1 } });
+  try {
+    Object.defineProperty(envCodeOf.jf.journal, 'migrate', {
+      configurable: true,
+      get() { throw new Error('boom-non-solana'); },
+    });
+    assert.equal((await envCodeOf.client.prepareJournalMigration(envCodeOf.trade)).error.code, 'UNAVAILABLE', `${tag}: C98 plain Error inside serialized maps via codeOf to UNAVAILABLE`);
+  } finally {
+    envCodeOf.close();
+  }
 });
 
 // ============================================================================
@@ -2542,9 +2638,14 @@ test('PBT: createSolanaEscrowClient reconcile, recover, journalState, explicit v
   try {
     const sellerSess = (await env.client.connect(env.trade, 'seller')).value;
 
-    // 1. journalState on v1 shows version=1, migrationSupported=true!
+    // 1. journalState on v1 shows version=1, migrationSupported=true, and deeply frozen (C119)!
     const js1 = await env.client.journalState(env.trade);
-    assert.equal(js1.ok && js1.value.version === 1 && js1.value.revision === 0 && js1.value.migrationSupported === true && js1.value.entries.length === 0, true, `${tag}: v1 journalState metadata`);
+    assert.equal(
+      js1.ok && Object.isFrozen(js1.value) && Object.isFrozen(js1.value.entries) &&
+        js1.value.version === 1 && js1.value.revision === 0 && js1.value.migrationSupported === true && js1.value.entries.length === 0,
+      true,
+      `${tag}: v1 journalState metadata frozen`,
+    );
 
     // Prepare an unsigned local release review (leaves 1 'prepared' record in v1)!
     const preMigReview = (await env.client.prepare(env.trade, sellerSess, 'release')).value;
@@ -2642,11 +2743,12 @@ test('PBT: createSolanaEscrowClient reconcile, recover, journalState, explicit v
     const migDone = await migDoneP;
     assert.equal(migCalls, 1, `${tag}: C82 exact 1 migrate call`);
     assert.equal(
-      migDone.ok && migDone.value.version === 2 && migDone.value.migrationSupported === false &&
-        migDone.value.entries.length === 2 && migDone.value.entries.every(e => e.identity !== null) &&
-        migDone.value.revision === 6,
+      migDone.ok && Object.isFrozen(migDone.value) && Object.isFrozen(migDone.value.entries) &&
+        Object.isFrozen(migDone.value.entries[0]) && migDone.value.version === 2 &&
+        migDone.value.migrationSupported === false && migDone.value.entries.length === 2 &&
+        migDone.value.entries.every(e => e.identity !== null) && migDone.value.revision === 6,
       true,
-      `${tag}: confirmJournalMigration upgrades v1 -> v2`,
+      `${tag}: confirmJournalMigration upgrades v1 -> v2 with frozen SolanaJournalState`,
     );
     assert.equal(env.cluster.calls.length === callsBeforeConf && env.wf.calls.sign.length === signBeforeConf, true, `${tag}: confirmJournalMigration makes 0 RPC & 0 wallet calls`);
     // C61 & C87: successful migration bumped authorityEpoch -> cancel(preOkMigReview) returns CANCELLED with 0 journal writes!
@@ -2854,6 +2956,67 @@ test('PBT: createSolanaEscrowClient reconcile, recover, journalState, explicit v
     }
   } finally {
     envC72.close();
+  }
+
+  // (e) C111 reconcileAll landed fund with absent escrow -> INTEGRITY_FAILURE (not TypeError -> UNAVAILABLE)!
+  const envC111 = setupClientEnv(rng, 'native', { clusterOptions: { absent: true }, journalOptions: { version: 2 } });
+  try {
+    const s111 = (await envC111.client.connect(envC111.trade, 'seller')).value;
+    const sub111 = await envC111.client.fund(envC111.trade, s111);
+    assert.equal(sub111.ok, true, `${tag}: C111 fund submitted`);
+    envC111.cluster.advance(2);
+    // Do NOT create escrow account (snapshot.escrow === null), land fund finalized with err: null!
+    envC111.cluster.land(sub111.value.signature, { level: 'finalized', err: null });
+    const rec111 = await envC111.client.reconcile(envC111.trade);
+    assert.equal(rec111.ok === false && rec111.error.code === 'INTEGRITY_FAILURE', true, `${tag}: C111 reconcileAll absent escrow after landed fund -> INTEGRITY_FAILURE`);
+  } finally {
+    envC111.close();
+  }
+
+  // (f) C112 dispose inside onRead during prepareJournalMigration -> CANCELLED!
+  const envC112 = setupClientEnv(rng, 'native', { journalOptions: { version: 1 } });
+  try {
+    envC112.jf.hooks.onRead = async () => { envC112.client.dispose(); return undefined; };
+    assert.equal((await envC112.client.prepareJournalMigration(envC112.trade)).error.code, 'CANCELLED', `${tag}: C112 dispose mid-prepareJournalMigration -> CANCELLED`);
+  } finally {
+    envC112.close();
+  }
+
+  // (g) C114 dispose inside onMigrate during confirmJournalMigration -> CANCELLED!
+  const envC114 = setupClientEnv(rng, 'native', { journalOptions: { version: 1 } });
+  try {
+    const m114 = (await envC114.client.prepareJournalMigration(envC114.trade)).value;
+    envC114.jf.hooks.onMigrate = async () => { envC114.client.dispose(); return undefined; };
+    assert.equal((await envC114.client.confirmJournalMigration(m114)).error.code, 'CANCELLED', `${tag}: C114 dispose mid-confirmJournalMigration -> CANCELLED`);
+  } finally {
+    envC114.close();
+  }
+
+  // (h) C117 recover() cancelling 2 legacy v1 local unsigned prepared records in one pass updates revision!
+  const envC117 = setupClientEnv(rng, 'native', { journalOptions: { version: 1 } });
+  try {
+    const rdr117 = new SolanaChainReader({ rpc: envC117.cluster.rpc, registry: envC117.registry, timeoutMs: 2_000, now: () => 1_000 });
+    try {
+      const sn117 = (await readTrustedSnapshot(rdr117, envC117.trade, { generation: 0, requestSequence: 1, signal: new AbortController().signal })).value;
+      const pl117 = planRelease(envC117.trade, sn117, 'seller', MARGINS).value;
+      const bh117 = envC117.cluster.hashOf(SLOT);
+      const u1 = makeIntentForPlan(envC117.trade, pl117, { intentId: intentIdFor('c117-u1'), blockhash: bh117, createdAt: 1_000 });
+      const u2 = makeIntentForPlan(envC117.trade, pl117, { intentId: intentIdFor('c117-u2'), blockhash: bh117, createdAt: 1_010 });
+      const slot117 = envC117.jf.slotOf(envC117.binding);
+      slot117.records.set(u1.intentId, u1);
+      slot117.records.set(u2.intentId, u2);
+      slot117.revision = 2;
+      const recov117 = await envC117.client.recover(envC117.trade);
+      assert.equal(
+        recov117.ok && recov117.value.length === 2 && recov117.value.every(r => r.state === 'cancelled'),
+        true,
+        `${tag}: C117 recover cancels 2 legacy unsigned prepared records updating revision across loop`,
+      );
+    } finally {
+      rdr117.dispose();
+    }
+  } finally {
+    envC117.close();
   }
 });
 
